@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 2.5.0
 
 ### Added
 
 - **The Steam row names each game.** Expanding it lists every game under its library, such as `Counter-Strike 2  412 MB`, largest first, with the name taken from Steam's own app manifest. A game Steam has no manifest for shows its app ID. The clean still empties each library's whole `shadercache` folder, exactly as before.
+
+### Changed
+
+- The Steam row is measured in one pass instead of two. The per game list used to walk each `shadercache` folder again after the total, which on an 18,000 file test cache took 149 ms instead of 72 ms.
 
 ### Fixed
 
@@ -22,8 +26,6 @@
 - When a stopped clean finishes, focus moves from the result to **Scan again**.
 - A folder button that says **Not found** is now also named that way for a screen reader.
 - A file deleted into the Recycle Bin while the bin was being emptied no longer shows as a failure. Items left in the bin count as failed only when Windows reports that the empty did not work.
-- The Steam row is measured in one pass instead of two. The per game list used to walk each `shadercache` folder again after the total, which on an 18,000 file test cache took 149 ms instead of 72 ms.
-
 ## 2.4.0
 
 ### Added
