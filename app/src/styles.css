@@ -507,6 +507,22 @@ button {
   font-size: 12px;
 }
 
+/* A game inside the library line above it, indented so it reads as part of it. */
+.folders .part {
+  margin-left: 18px;
+  padding-block: 5px;
+}
+
+.part-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
 /* ---- footer ---- */
 
 .dock {

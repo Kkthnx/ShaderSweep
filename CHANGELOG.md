@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **The Steam row names each game.** Expanding it lists every game under its library, such as `Counter-Strike 2  412 MB`, largest first, with the name taken from Steam's own app manifest. A game Steam has no manifest for shows its app ID. The clean still empties each library's whole `shadercache` folder, exactly as before.
+
 ### Fixed
 
 - **Stop during the first moment of a clean now works.** A stop sent before the clean had started on its worker was wiped when it did start, so the clean ran to the end. Each clean now has a number that Stop carries, so a stop reaches the run it was meant for, even before that run starts, and a stop that lands just after a clean ends no longer stops the next one.

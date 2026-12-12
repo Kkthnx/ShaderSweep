@@ -5,9 +5,16 @@ export interface Adapter {
   date: string;
 }
 
+export interface Part {
+  name: string;
+  bytes: number;
+}
+
 export interface Folder {
   path: string;
   bytes: number;
+  /** Largest first. Display only, a clean still empties the whole folder. */
+  breakdown?: Part[];
 }
 
 export type GroupId = "shaders" | "launchers" | "housekeeping";

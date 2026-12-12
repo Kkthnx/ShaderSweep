@@ -9,6 +9,18 @@ use crate::drivers::Adapter;
 pub struct Folder {
     pub path: String,
     pub bytes: u64,
+    /// What the folder holds, largest first, for display only. A clean still
+    /// empties the whole folder. Left out for rows that have no breakdown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub breakdown: Vec<Part>,
+}
+
+/// A named share of a folder, such as one game's shaders in a Steam library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Part {
+    pub name: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
