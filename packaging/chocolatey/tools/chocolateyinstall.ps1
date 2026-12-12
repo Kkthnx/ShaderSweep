@@ -7,8 +7,8 @@ $exe = Join-Path $toolsDir 'ShaderSweep.exe'
 $packageArgs = @{
     packageName    = $env:ChocolateyPackageName
     fileFullPath   = $exe
-    url64bit       = 'https://github.com/Kkthnx/ShaderSweep/releases/download/2.4.0/ShaderSweep-2.4.0.exe'
-    checksum64     = '18886927BB3FD45B35457DAA3791E300FF2D79A0D109D37688275182328B5289'
+    url64bit       = 'https://github.com/Kkthnx/ShaderSweep/releases/download/2.5.0/ShaderSweep-2.5.0.exe'
+    checksum64     = 'B333F3316190AEEC9530297CAC68B30F8A4650BC4FE8C0322715A16FD736EDE8'
     checksumType64 = 'sha256'
 }
 Get-ChocolateyWebFile @packageArgs
