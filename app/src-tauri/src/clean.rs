@@ -112,24 +112,34 @@ fn try_remove(path: &Path, root: &Path) -> Removal {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Removal::AlreadyGone),
         Err(_) => None,
     };
-    let first = native::delete_inside(path, root);
-    let denied = matches!(&first, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
-    if let Some(done) = settle(first) {
-        return done;
-    }
-    if denied {
-        // Two deletes of one file at the same moment, ours and another
-        // program's, leave the loser with access denied while the winner's
-        // delete is still pending. Measured on this PC, about 3 in 1,440 runs
-        // of a test that does exactly that. A file held open by a driver
-        // reports a sharing violation instead, so only this error is looked
-        // at twice and a truly stuck file costs no more than a short wait.
-        thread::sleep(Duration::from_millis(2));
-        if let Some(done) = settle(native::delete_inside(path, root)) {
-            return done;
+    let mut result = native::delete_inside(path, root);
+    // Two deletes of one file at the same moment, ours and another program's,
+    // leave the loser with access denied while the winner's delete is still
+    // pending. On this PC that clears within 2 ms. On a slower machine with
+    // antivirus looking at every file it took longer, so the wait backs off,
+    // about 90 ms at most. A file held open by a driver reports a sharing
+    // violation instead, so a truly stuck file never waits here.
+    for wait in RETRY_WAITS_MS {
+        let denied = matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        if !denied {
+            break;
         }
+        thread::sleep(Duration::from_millis(wait));
+        result = native::delete_inside(path, root);
     }
-    Removal::Stuck
+    match settle(result) {
+        Some(Removal::Refused) | None if is_gone(path) => Removal::AlreadyGone,
+        Some(done) => done,
+        None => Removal::Stuck,
+    }
+}
+
+const RETRY_WAITS_MS: [u64; 5] = [2, 5, 10, 25, 50];
+
+/// The name no longer exists, so whatever went wrong, another program has
+/// already deleted the file.
+fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Most deleting threads at once. A delete spends nearly all its time waiting
@@ -345,8 +355,7 @@ pub fn clear_contents(
         let Some(real) = native::located_inside(&path, root) else {
             // Released and deleted by its owner since, so neither stuck nor
             // queued.
-            if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
+            if is_gone(&path) {
                 continue;
             }
             count_failed(&mut out, path, len);
@@ -572,6 +581,43 @@ mod tests {
     }
 
     #[test]
+    fn a_delete_another_program_keeps_pending_for_a_while_is_not_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = native::real_folder(dir.path()).unwrap();
+        let path = root.join("slow.tmp");
+        file(&path, 10);
+
+        // Another program opens the file, marks it deleted the classic way,
+        // and is slow to let go, the way a busy machine with antivirus is.
+        // Until it closes, every other open is told access denied.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .access_mode(0x0001_0000 | 0x80) // DELETE | FILE_READ_ATTRIBUTES
+            .share_mode(7)
+            .open(&path)
+            .unwrap();
+        let info: u8 = 1;
+        // SAFETY: a valid open handle and a one byte FILE_DISPOSITION_INFO.
+        let marked = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                std::os::windows::io::AsRawHandle::as_raw_handle(&held),
+                windows_sys::Win32::Storage::FileSystem::FileDispositionInfo,
+                (&info as *const u8).cast(),
+                1,
+            )
+        };
+        assert_ne!(marked, 0, "could not mark the file for deletion");
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drop(held);
+        });
+
+        assert_eq!(try_remove(&path, &root), Removal::AlreadyGone);
+        release.join().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn files_another_program_removes_mid_run_are_not_counted_as_failed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Temp");
@@ -594,7 +640,17 @@ mod tests {
             }
         });
 
-        assert_eq!(out.failed_files, 0, "a vanished file is not a failure");
+        // On failure, say which files and whether they still exist, so a run
+        // on a slow machine shows which case it hit.
+        let left: Vec<String> = out
+            .failed_samples
+            .iter()
+            .map(|p| format!("{} exists={}", p.display(), !is_gone(p)))
+            .collect();
+        assert_eq!(
+            out.failed_files, 0,
+            "a vanished file is not a failure: {left:?}"
+        );
         assert_eq!(out.failed_bytes, 0);
         assert_eq!(out.freed, u64::from(out.removed_files) * 10);
         assert!(out.removed_files as usize <= total);
