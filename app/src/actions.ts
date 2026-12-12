@@ -10,6 +10,7 @@ export function fail(error: unknown): void {
   state.phase = "error";
   state.error = error instanceof Error ? error.message : String(error);
   render();
+  keepFocus();
 }
 
 /**
@@ -33,7 +34,9 @@ export function keepFocus(): void {
     !active ||
     active === document.body ||
     !active.isConnected ||
-    (active as HTMLButtonElement).disabled === true;
+    (active as HTMLButtonElement).disabled === true ||
+    // The result area only holds focus while the main button cannot.
+    (active === el.summary && !el.go.disabled);
   if (!lost) return;
   if (!el.go.disabled) {
     el.go.focus({ preventScroll: true });
@@ -115,6 +118,9 @@ export async function runClean(): Promise<void> {
     state.result = await clean(cleanRun, ids, state.preview, state.queue);
     state.phase = "done";
     render();
+    // After a Stop, focus waited on the result while the button was disabled.
+    // It is enabled again as Scan again.
+    keepFocus();
 
     const result = state.result;
     const amount = formatBytes(result.freed);
@@ -166,12 +172,24 @@ export async function startRestart(): Promise<void> {
   }
   state.now = Date.now();
   render();
+  // The Restart now button that opened the dialog went away with its notice.
+  // While the countdown runs, Cancel restart is the one thing worth reaching.
+  const cancel = el.notice.querySelector<HTMLElement>('[data-action="cancel-restart"]');
+  if (cancel && state.restart?.kind === "counting") {
+    cancel.focus({ preventScroll: true });
+    // The countdown is a timer, which a screen reader does not read as it
+    // ticks, so say once that it started.
+    announce(`Restarting in ${Math.round((state.restart.endsAt - state.now) / 1000)} seconds.`);
+  } else {
+    keepFocus();
+  }
 }
 
 export async function stopRestart(): Promise<void> {
   try {
     await cancelRestart();
     state.restart = null;
+    announce("Restart cancelled.");
   } catch (error) {
     state.restart = {
       kind: "error",
@@ -179,6 +197,8 @@ export async function stopRestart(): Promise<void> {
     };
   }
   render();
+  // The countdown and its Cancel restart button are gone.
+  keepFocus();
 }
 
 export async function copyText(text: string): Promise<boolean> {

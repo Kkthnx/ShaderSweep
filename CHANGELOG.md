@@ -16,6 +16,11 @@
 - Cloud placeholders, deduplicated files and other reparse points that hold data are no longer treated as links. They are sized, entered and freed like the files and folders they are, still deleted without being followed. Only symlinks, junctions, mount points and other name surrogates count as links.
 - A cloud or archived file whose data is not on this PC no longer counts toward the size or the space freed.
 - A file on a volume Windows cannot name with a drive letter, such as some RAM disks, is counted as left behind instead of as already gone. Caches on such volumes are still skipped, since every safety check works on drive letter paths.
+- **Options no longer runs off the top of the window at high Windows zoom.** In a short window the panel now stops below the top edge and scrolls inside.
+- Escape closes the Options panel and puts focus back on Options.
+- After **Restart now**, focus moves to **Cancel restart** and a screen reader hears that the countdown started. Cancelling says so and puts focus on the main button instead of the page.
+- When a stopped clean finishes, focus moves from the result to **Scan again**.
+- A folder button that says **Not found** is now also named that way for a screen reader.
 
 ## 2.4.0
 

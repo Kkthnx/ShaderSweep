@@ -541,6 +541,12 @@ button {
   bottom: calc(100% + 8px);
   left: 0;
   z-index: 5;
+  /* At high Windows zoom the window can be shorter than the panel, which then
+     ran off the top. 100% here is the dock's own height, so the panel stops
+     12px below the top of the window and scrolls inside instead. */
+  max-height: calc(100vh - 100% - 20px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   margin: 0;
   padding: 6px 16px 12px;
   border: 1px solid var(--line-strong);
