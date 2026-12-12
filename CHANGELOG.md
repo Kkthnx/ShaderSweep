@@ -13,6 +13,8 @@
 - Keyboard focus no longer drops to the page after **Stop** or after **Open** says **Not found**. It stays on the result or on that button.
 - A second damaged `state.json` is kept as `state.json.bad2` instead of replacing the first, and a record that fails to save no longer leaves a temporary file behind.
 - On FAT and exFAT drives, a read only file that cannot be deleted keeps its read only flag.
+- A file deleted into the Recycle Bin while the bin was being emptied no longer shows as a failure. Items left in the bin count as failed only when Windows reports that the empty did not work.
+- The Steam row is measured in one pass instead of two. The per game list used to walk each `shadercache` folder again after the total, which on an 18,000 file test cache took 149 ms instead of 72 ms.
 
 ## 2.4.0
 
