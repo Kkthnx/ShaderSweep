@@ -169,7 +169,8 @@ pub fn run(args: &[String]) -> i32 {
 
     let (ids, skipped) = split_running(&options, &system::running_processes());
 
-    match engine::clean(&ids, options.preview, options.queue_locked, |_| {}) {
+    // The command line has no Stop button, so its run has no number.
+    match engine::clean(0, &ids, options.preview, options.queue_locked, |_| {}) {
         Ok(result) => {
             let mut text = result.report.clone();
             for id in &skipped {

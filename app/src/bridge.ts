@@ -15,18 +15,20 @@ export async function scan(): Promise<ScanResult> {
   return inTauri ? invoke<ScanResult>("scan") : (await mock()).mockScan();
 }
 
+/** `runId` names this clean, so a Stop reaches the run it was meant for. */
 export async function clean(
+  runId: number,
   ids: string[],
   preview: boolean,
   queueLocked: boolean,
 ): Promise<CleanResult> {
   return inTauri
-    ? invoke<CleanResult>("clean", { ids, preview, queueLocked })
+    ? invoke<CleanResult>("clean", { runId, ids, preview, queueLocked })
     : (await mock()).mockClean(ids, preview);
 }
 
-export async function cancelClean(): Promise<void> {
-  if (inTauri) await invoke("cancel_clean");
+export async function cancelClean(runId: number): Promise<void> {
+  if (inTauri) await invoke("cancel_clean", { runId });
   else (await mock()).mockCancel();
 }
 
