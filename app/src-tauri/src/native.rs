@@ -10,17 +10,17 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_FOUND,
-    ERROR_NOT_SUPPORTED,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, GetDiskFreeSpaceExW,
-    GetFinalPathNameByHandleW, GetLongPathNameW, MoveFileExW, SetFileInformationByHandle, DELETE,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT,
-    VOLUME_NAME_DOS,
+    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FindClose, FindFirstFileW,
+    GetDiskFreeSpaceExW, GetFinalPathNameByHandleW, GetLongPathNameW, MoveFileExW,
+    SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 
 use crate::fsutil::{is_inside, plain};
@@ -102,6 +102,17 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
             if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
+            // The entry is open, so it exists. Windows answers path not found
+            // when its volume has no drive letter or folder the mount manager
+            // knows, as on some RAM disks and virtual drives. Every check here
+            // compares drive letter paths, so such a place is refused rather
+            // than named another way, and it must not read as already gone.
+            if error.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the volume has no drive letter Windows can name",
+                ));
+            }
             return Err(error);
         }
         // Too small a buffer returns the size needed, nul included.
@@ -158,6 +169,33 @@ fn long_name(path: &Path) -> io::Result<PathBuf> {
 fn same_place(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
     norm(a) == norm(b)
+}
+
+/// The reparse tag of the entry at `path` itself, or 0 when it is not a
+/// reparse point.
+///
+/// Read from the folder listing, which never opens the entry. A reparse point
+/// with a tag no running driver handles was seen to refuse even a no-follow
+/// open, and its tag must still be known to tell a link from data.
+pub fn reparse_tag(path: &Path) -> io::Result<u32> {
+    let name = wide(long_form(path).as_os_str());
+    // SAFETY: an all zero WIN32_FIND_DATAW is a valid value of plain data.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is nul terminated and `data` is valid for writes. A
+    // Windows file name cannot hold a wildcard, so this finds only `path`.
+    let find = unsafe { FindFirstFileW(name.as_ptr(), &mut data) };
+    if find == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `find` is the valid search handle opened just above.
+    unsafe { FindClose(find) };
+    Ok(
+        if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            data.dwReserved0
+        } else {
+            0
+        },
+    )
 }
 
 /// Another program has marked the entry deleted and not let go of it yet.
@@ -532,6 +570,19 @@ mod tests {
         junction(&link, &target);
         assert!(real_folder(&link).is_err());
         assert!(real_folder(&target).is_ok());
+    }
+
+    #[test]
+    fn reads_the_tag_of_the_entry_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_file = dir.path().join("plain.bin");
+        fs::write(&plain_file, b"x").unwrap();
+        assert_eq!(reparse_tag(&plain_file).unwrap(), 0);
+
+        let link = dir.path().join("link");
+        junction(&link, dir.path());
+        assert_eq!(reparse_tag(&link).unwrap(), 0xA000_0003, "a mount point");
+        assert!(reparse_tag(&dir.path().join("missing")).is_err());
     }
 
     #[test]
