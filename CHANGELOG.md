@@ -21,6 +21,8 @@
 - After **Restart now**, focus moves to **Cancel restart** and a screen reader hears that the countdown started. Cancelling says so and puts focus on the main button instead of the page.
 - When a stopped clean finishes, focus moves from the result to **Scan again**.
 - A folder button that says **Not found** is now also named that way for a screen reader.
+- A file deleted into the Recycle Bin while the bin was being emptied no longer shows as a failure. Items left in the bin count as failed only when Windows reports that the empty did not work.
+- The Steam row is measured in one pass instead of two. The per game list used to walk each `shadercache` folder again after the total, which on an 18,000 file test cache took 149 ms instead of 72 ms.
 
 ## 2.4.0
 

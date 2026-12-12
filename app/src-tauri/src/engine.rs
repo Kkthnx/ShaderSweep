@@ -118,16 +118,15 @@ fn scan_provider(provider: &Provider, ctx: &Context, live: &Live) -> ProviderSca
         Kind::Folders => {
             let eligible = provider.eligible();
             for path in targets(provider, ctx) {
-                let size = dir_size_where(&path, &eligible);
-                bytes += size.bytes;
-                files += size.files;
                 // Only Steam keeps one subfolder per game with a name on
                 // disk to match it, so only that row gets a breakdown.
-                let breakdown = if provider.id == "steam" {
-                    steam::game_breakdown(&path, &eligible, size.bytes)
+                let (size, breakdown) = if provider.id == "steam" {
+                    steam::measure_by_game(&path, &eligible)
                 } else {
-                    Vec::new()
+                    (dir_size_where(&path, &eligible), Vec::new())
                 };
+                bytes += size.bytes;
+                files += size.files;
                 folders.push(Folder {
                     path: path.to_string_lossy().into_owned(),
                     bytes: size.bytes,
@@ -536,12 +535,28 @@ fn clean_recycle_bin(preview: bool) -> Outcome {
         return outcome;
     }
 
-    system::empty_recycle_bin();
-    let after = system::recycle_bin();
+    let emptied = system::empty_recycle_bin();
+    bin_outcome(before, emptied, system::recycle_bin())
+}
+
+/// What emptying the bin did, from its size before, whether Windows said the
+/// empty worked, and its size after.
+///
+/// Anything deleted between the empty and the second look lands in the bin
+/// too, so a bin that is not empty afterwards does not by itself mean the
+/// empty failed. When Windows says it worked, all that was there before is
+/// counted as freed. When it says it failed, whatever is still there counts
+/// as left behind, up to what was there before, so the result never looks
+/// more complete than it was.
+fn bin_outcome(before: system::RecycleBin, emptied: bool, after: system::RecycleBin) -> Outcome {
+    let mut outcome = Outcome::default();
+    if emptied {
+        outcome.freed = before.bytes;
+        outcome.removed_files = before.items as u32;
+        return outcome;
+    }
     outcome.freed = before.bytes.saturating_sub(after.bytes);
     outcome.removed_files = before.items.saturating_sub(after.items) as u32;
-    // Whatever is still in the bin was not emptied, and the result says so
-    // instead of looking complete.
     outcome.failed_files = after.items.min(before.items) as u32;
     outcome.failed_bytes = after.bytes.min(before.bytes);
     outcome
@@ -1186,6 +1201,40 @@ mod tests {
             &no_steps(),
         );
         assert!(!before.queue_check.unwrap().restarted);
+    }
+
+    fn bin(bytes: u64, items: u64) -> system::RecycleBin {
+        system::RecycleBin { bytes, items }
+    }
+
+    #[test]
+    fn items_binned_after_a_good_empty_are_not_counted_as_failed() {
+        // Something was deleted into the bin between the empty and the
+        // second look. The empty itself worked.
+        let out = bin_outcome(bin(5_000, 4), true, bin(700, 2));
+        assert_eq!((out.freed, out.removed_files), (5_000, 4));
+        assert_eq!((out.failed_files, out.failed_bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_bin_that_did_not_empty_still_shows_what_stayed() {
+        let out = bin_outcome(bin(5_000, 4), false, bin(5_000, 4));
+        assert_eq!((out.freed, out.removed_files), (0, 0));
+        assert_eq!((out.failed_files, out.failed_bytes), (4, 5_000));
+
+        // Part of it went before the failure.
+        let out = bin_outcome(bin(5_000, 4), false, bin(1_000, 1));
+        assert_eq!((out.freed, out.removed_files), (4_000, 3));
+        assert_eq!((out.failed_files, out.failed_bytes), (1, 1_000));
+    }
+
+    #[test]
+    fn a_failed_empty_never_reports_more_left_than_was_there() {
+        let out = bin_outcome(bin(100, 1), false, bin(900, 6));
+        assert_eq!((out.failed_files, out.failed_bytes), (1, 100));
+        // An empty bin that Windows refuses to empty again is not a failure.
+        let out = bin_outcome(bin(0, 0), false, bin(0, 0));
+        assert_eq!((out.freed, out.failed_files), (0, 0));
     }
 
     #[test]
