@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -52,8 +55,78 @@ fn file() -> Option<PathBuf> {
 }
 
 pub fn load() -> Option<LastClean> {
-    let text = fs::read_to_string(file()?).ok()?;
-    serde_json::from_str(&text).ok()
+    load_from(&file()?).ok().flatten()
+}
+
+/// `Ok(None)` when there is no record yet, `Err` when there is one that
+/// cannot be read as a record.
+fn load_from(path: &Path) -> std::io::Result<Option<LastClean>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
+/// Held while a record is read, changed and written, so the window and a
+/// scheduled command line run cannot each overwrite what the other wrote.
+/// Windows drops the lock with the handle, even if the process dies.
+struct Lock(#[allow(dead_code)] fs::File);
+
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+fn lock(path: &Path) -> std::io::Result<Lock> {
+    let lock_path = path.with_extension("lock");
+    let mut tries = 0;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(file) => return Ok(Lock(file)),
+            // A record takes milliseconds to write, so two seconds of waiting
+            // means something is wrong rather than busy.
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && tries < 80 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Reads the record for changing it. A record that cannot be read is kept
+/// beside it as `state.json.bad` rather than silently replaced, since it holds
+/// the total freed and the files waiting for a restart.
+fn load_for_update(path: &Path) -> std::io::Result<Option<LastClean>> {
+    match load_from(path) {
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            fs::rename(path, path.with_extension("json.bad"))?;
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+/// Reads, changes and writes the record under the lock.
+fn update(change: impl FnOnce(Option<LastClean>) -> Option<LastClean>) -> std::io::Result<()> {
+    let Some(path) = file() else {
+        return Ok(());
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let _held = lock(&path)?;
+    match change(load_for_update(&path)?) {
+        Some(record) => write_to(&path, &record),
+        None => Ok(()),
+    }
 }
 
 /// The record that follows a run, carrying the totals and the queue forward.
@@ -93,34 +166,30 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn write(record: &LastClean) -> std::io::Result<()> {
-    let Some(path) = file() else {
-        return Ok(());
-    };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    // Through a temporary file, so a crash never leaves half a record.
-    let tmp = path.with_extension("json.tmp");
+fn write_to(path: &Path, record: &LastClean) -> std::io::Result<()> {
+    // Through a temporary file, so a crash never leaves half a record. The
+    // name carries the process id, so two processes never share one.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, serde_json::to_vec_pretty(record)?)?;
-    fs::rename(&tmp, &path)
+    fs::rename(&tmp, path)
 }
 
 pub fn save(run: &RunSummary) -> std::io::Result<()> {
-    write(&next_record(load().as_ref(), run, now_secs()))
+    let now = now_secs();
+    update(|previous| Some(next_record(previous.as_ref(), run, now)))
 }
 
 /// Forgets the queued files once their outcome has been reported.
 pub fn clear_queue() -> std::io::Result<()> {
-    let Some(mut record) = load() else {
-        return Ok(());
-    };
-    if record.queued.is_empty() {
-        return Ok(());
-    }
-    record.queued.clear();
-    record.queued_at = 0;
-    write(&record)
+    update(|record| {
+        let mut record = record?;
+        if record.queued.is_empty() {
+            return None;
+        }
+        record.queued.clear();
+        record.queued_at = 0;
+        Some(record)
+    })
 }
 
 /// Keeps the text of the last real run beside the state file.
@@ -327,6 +396,59 @@ mod tests {
         let parsed: LastClean = serde_json::from_str(text).unwrap();
         assert_eq!(parsed.total_freed, 0);
         assert!(parsed.queued.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_record_is_kept_aside_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"{ half a rec").unwrap();
+
+        assert!(
+            load_from(&path).is_err(),
+            "damaged is not the same as missing"
+        );
+        assert_eq!(load_for_update(&path).unwrap(), None);
+        assert_eq!(
+            fs::read(path.with_extension("json.bad")).unwrap(),
+            b"{ half a rec"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_missing_record_is_simply_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_from(&dir.path().join("state.json")).unwrap(), None);
+    }
+
+    #[test]
+    fn only_one_process_holds_the_lock_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let first = lock(&path).unwrap();
+        // The lock file is opened exclusively, so a second open fails until
+        // the first is dropped.
+        assert!(fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(path.with_extension("lock"))
+            .is_err());
+        drop(first);
+        assert!(lock(&path).is_ok());
+    }
+
+    #[test]
+    fn a_written_record_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let record = LastClean {
+            total_freed: 42,
+            ..LastClean::default()
+        };
+        write_to(&path, &record).unwrap();
+        assert_eq!(load_from(&path).unwrap(), Some(record));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temp left");
     }
 
     // ---- checking the queue after a restart ----

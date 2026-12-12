@@ -28,8 +28,8 @@ ShaderSweep keeps each GPU's driver version from your last clean, so it can tell
 | Group | Rows | Starts ticked |
 | --- | --- | --- |
 | Shader caches | NVIDIA, AMD, Intel, the Windows DirectX cache, Steam | Yes |
-| Game launchers | Discord (including PTB and Canary), Epic Games Launcher, Battle.net, Steam client web cache, EA app, Ubisoft Connect, GOG Galaxy | Yes |
-| Game launchers | World of Warcraft `Cache` folders | No |
+| Game launchers | Discord (including PTB and Canary), Epic Games Launcher, Battle.net, Steam client web cache and library artwork, NVIDIA App web cache, EA app, Ubisoft Connect, GOG Galaxy | Yes |
+| Game launchers | World of Warcraft `Cache` folders, Steam logs and crash dumps | No |
 | Windows housekeeping | Temporary files, thumbnail cache, Delivery Optimization files | Yes |
 | Windows housekeeping | Windows Update downloads, Prefetch, error reports, GPU crash dumps, Recycle Bin, Event Viewer logs, driver installer leftovers | No |
 
@@ -76,7 +76,7 @@ ShaderSweep.exe --clean --only nvidia,windows
 ShaderSweep.exe --clean --include installers
 ```
 
-Row names for `--only` and `--include` are `nvidia`, `amd`, `intel`, `windows`, `steam`, `discord`, `epic`, `battlenet`, `steamclient`, `ea`, `ubisoft`, `gog`, `wow`, `temp`, `thumbnails`, `deliveryopt`, `wucache`, `prefetch`, `errors`, `gpudumps`, `recyclebin`, `eventlogs` and `installers`.
+Row names for `--only` and `--include` are `nvidia`, `amd`, `intel`, `windows`, `steam`, `discord`, `epic`, `battlenet`, `steamclient`, `steamlogs`, `nvidiaapp`, `ea`, `ubisoft`, `gog`, `wow`, `temp`, `thumbnails`, `deliveryopt`, `wucache`, `prefetch`, `errors`, `gpudumps`, `recyclebin`, `eventlogs` and `installers`.
 
 A row for an app that is running is skipped unless you name it with `--only`. Exit codes are 0 for done, 1 when some files were in use and 2 for an error. The result is saved to `%LOCALAPPDATA%\ShaderSweep\last-run.txt`. `ShaderSweep.exe --help` lists every option.
 

@@ -200,9 +200,11 @@ export function renderNotice(): void {
       // Only an error interrupts. A countdown changes every second, so it is a
       // timer, which a screen reader does not read out as it ticks.
       const role = n.kind === "error" ? "alert" : n.key === "countdown" ? "timer" : "group";
+      // A group is announced by its name, so give it the notice title.
+      const named = role === "group" ? ` aria-label="${escapeHtml(n.title)}"` : "";
 
       if (n.sticky) {
-        return `<div class="notice notice-${n.kind}" role="${role}">
+        return `<div class="notice notice-${n.kind}" role="${role}"${named}>
           <span class="notice-icon">${icon}</span>
           <div class="notice-body"><strong>${escapeHtml(n.title)}</strong><p>${escapeHtml(n.body)}</p>${action}</div>
         </div>`;
@@ -211,7 +213,7 @@ export function renderNotice(): void {
       // Everything that is only good to know folds down to one line, so the
       // list of caches stays on screen. The title says enough to decide.
       const open = state.openNotices.has(n.key);
-      return `<div class="notice notice-${n.kind} is-compact${open ? " is-open" : ""}" role="${role}">
+      return `<div class="notice notice-${n.kind} is-compact${open ? " is-open" : ""}" role="${role}"${named}>
         <div class="notice-bar">
           <button class="notice-toggle" type="button" data-notice="${n.key}" aria-expanded="${open}">
             <span class="notice-icon">${icon}</span>

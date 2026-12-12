@@ -1,13 +1,28 @@
 //! The Win32 calls the app needs.
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{c_void, OsStr, OsString};
+use std::fs::{self, File};
+use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
-use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT,
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, GetDiskFreeSpaceExW,
+    GetFinalPathNameByHandleW, MoveFileExW, SetFileInformationByHandle, DELETE,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT,
+    VOLUME_NAME_DOS,
+};
+
+use crate::fsutil::{is_inside, plain};
 use windows_sys::Win32::System::RestartManager::{
     RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
     RM_PROCESS_INFO,
@@ -17,6 +32,20 @@ use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Classic Win32 calls stop at 260 characters unless the path carries the
+/// `\\?\` prefix. Rust's own file calls add it themselves, but a direct call
+/// such as `MoveFileExW` does not, so a deep file could be deleted when free
+/// yet never queued when locked.
+fn long_form(path: &Path) -> PathBuf {
+    let text = path.as_os_str();
+    if text.len() < 260 || text.to_string_lossy().starts_with(r"\\") {
+        return path.to_path_buf();
+    }
+    let mut long = OsString::from(r"\\?\");
+    long.push(text);
+    PathBuf::from(long)
 }
 
 /// Queues a file the display driver holds open for deletion at the next boot.
@@ -29,11 +58,169 @@ fn wide(text: &OsStr) -> Vec<u16> {
 /// The destination is a real null pointer. Passing an empty string instead
 /// fails with ERROR_PATH_NOT_FOUND.
 pub fn delete_on_reboot(path: &Path) -> bool {
-    let from = wide(path.as_os_str());
+    let from = wide(long_form(path).as_os_str());
     // SAFETY: `from` is a valid, nul terminated UTF-16 buffer that outlives
     // the call, and a null destination is the documented way to ask for a
     // delete.
     unsafe { MoveFileExW(from.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) != 0 }
+}
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// Opens the entry at `path` itself. A link is opened as the link, never as
+/// what it points to, and folders open too.
+fn open_no_follow(path: &Path, access: u32) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// Where an open entry really is, with every folder above it resolved, and
+/// without the `\\?\` prefix.
+fn final_path(file: &File) -> io::Result<PathBuf> {
+    let mut buf = vec![0u16; 300];
+    loop {
+        // SAFETY: the handle is open for the life of `file`, and the buffer
+        // pointer and length describe `buf` exactly.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Too small a buffer returns the size needed, nul included.
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(plain(Path::new(&OsString::from_wide(&buf))));
+        }
+        buf.resize(len, 0);
+    }
+}
+
+/// The real place of a folder that is about to be emptied. A folder that is
+/// itself a link is refused.
+pub fn real_folder(path: &Path) -> io::Result<PathBuf> {
+    let file = open_no_follow(path, FILE_READ_ATTRIBUTES)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    final_path(&file)
+}
+
+/// Where the entry at `path` really is, if that is inside `root`. Reading
+/// attributes is never blocked by another program holding the file, so this
+/// answers for locked files too.
+pub fn located_inside(path: &Path, root: &Path) -> Option<PathBuf> {
+    let file = open_no_follow(path, FILE_READ_ATTRIBUTES).ok()?;
+    let real = final_path(&file).ok()?;
+    is_inside(&real, root).then_some(real)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delete {
+    Done,
+    /// The entry resolved to a place outside the folder being cleared, so a
+    /// folder above it was swapped for a link after the walk listed it.
+    Outside,
+}
+
+/// Deletes the file, link or empty folder at `path`, but only once the open
+/// handle proves it lies inside `root`.
+///
+/// A delete by path looks the path up again, so a folder swapped for a link
+/// between the walk and the delete would steer it anywhere. Checking and
+/// deleting through one handle leaves no gap to swap anything in.
+pub fn delete_inside(path: &Path, root: &Path) -> io::Result<Delete> {
+    delete_inside_with(path, root, false)
+}
+
+fn delete_inside_with(path: &Path, root: &Path, legacy: bool) -> io::Result<Delete> {
+    let wanted = DELETE | FILE_READ_ATTRIBUTES;
+    // Write access to attributes is only needed to clear read only on older
+    // Windows, so a file that refuses it is still deleted without.
+    let file = match open_no_follow(path, wanted | FILE_WRITE_ATTRIBUTES) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => open_no_follow(path, wanted)?,
+        other => other?,
+    };
+    if !is_inside(&final_path(&file)?, root) {
+        return Ok(Delete::Outside);
+    }
+    if !legacy {
+        match mark_deleted(&file) {
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|c| c as u32),
+                    Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
+                ) => {}
+            done => return done.map(|()| Delete::Done),
+        }
+    }
+    mark_deleted_legacy(&file).map(|()| Delete::Done)
+}
+
+fn set_info<T>(file: &File, class: i32, info: &T) -> io::Result<()> {
+    // SAFETY: `info` is the structure `class` names, valid for the call, and
+    // the handle is open for the life of `file`.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            class,
+            (info as *const T).cast::<c_void>(),
+            std::mem::size_of::<T>() as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The name goes at once and read only files go too. Needs Windows 10 1809
+/// or later and NTFS.
+fn mark_deleted(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    set_info(file, FileDispositionInfoEx, &info)
+}
+
+/// For older Windows and for FAT and exFAT drives, where a Steam library may
+/// live. Read only has to be cleared by hand first.
+fn mark_deleted_legacy(file: &File) -> io::Result<()> {
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        let cleared = attributes & !FILE_ATTRIBUTE_READONLY;
+        // Zero times mean leave them as they are. Zero attributes would too,
+        // so a file with none left is set to normal instead.
+        let basic = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: if cleared == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                cleared
+            },
+        };
+        set_info(file, FileBasicInfo, &basic)?;
+    }
+    set_info(
+        file,
+        FileDispositionInfo,
+        &FILE_DISPOSITION_INFO { DeleteFile: true },
+    )
 }
 
 /// When Windows last started, in seconds since the Unix epoch. A restart
@@ -181,6 +368,118 @@ mod tests {
 
         let names = holders(&[path]);
         assert!(!names.is_empty(), "the test process holds this file");
+    }
+
+    #[test]
+    fn only_long_paths_get_the_long_prefix() {
+        let short = Path::new(r"C:\Users\a\AppData\Local\NVIDIA\DXCache\x.nvph");
+        assert_eq!(long_form(short), short);
+
+        let deep = format!(r"C:\{}\x.nvph", "d".repeat(300));
+        assert_eq!(
+            long_form(Path::new(&deep)),
+            PathBuf::from(format!(r"\\?\{deep}"))
+        );
+
+        let already = format!(r"\\?\C:\{}", "d".repeat(300));
+        assert_eq!(long_form(Path::new(&already)), PathBuf::from(&already));
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(made, "could not create the test junction");
+    }
+
+    fn read_only(path: &Path) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn deletes_a_read_only_file_inside_the_folder_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(dir.path()).unwrap();
+        for (name, legacy) in [("new.bin", false), ("old.bin", true)] {
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            read_only(&path);
+            assert_eq!(
+                delete_inside_with(&path, &root, legacy).unwrap(),
+                Delete::Done,
+                "{name}"
+            );
+            assert!(!path.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_file_reached_through_a_swapped_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("precious");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"x").unwrap();
+        let root = dir.path().join("DXCache");
+        fs::create_dir_all(&root).unwrap();
+        let root = real_folder(&root).unwrap();
+
+        // What a walk would see after `sub` was swapped for a junction.
+        junction(&root.join("sub"), &outside);
+        let through = root.join("sub").join("keep.txt");
+
+        assert_eq!(delete_inside(&through, &root).unwrap(), Delete::Outside);
+        assert!(outside.join("keep.txt").exists());
+        assert_eq!(located_inside(&through, &root), None);
+    }
+
+    #[test]
+    fn removes_a_link_itself_and_not_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("precious");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"x").unwrap();
+        let root = dir.path().join("DXCache");
+        fs::create_dir_all(&root).unwrap();
+        let root = real_folder(&root).unwrap();
+        let link = root.join("link");
+        junction(&link, &outside);
+
+        assert_eq!(delete_inside(&link, &root).unwrap(), Delete::Done);
+        assert!(fs::symlink_metadata(&link).is_err(), "the link is gone");
+        assert!(outside.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_a_link_is_not_a_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("t");
+        fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("DXCache");
+        junction(&link, &target);
+        assert!(real_folder(&link).is_err());
+        assert!(real_folder(&target).is_ok());
+    }
+
+    #[test]
+    fn a_locked_file_is_still_located() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(dir.path()).unwrap();
+        let path = root.join("held.nvph");
+        fs::write(&path, b"x").unwrap();
+        let _guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert_eq!(located_inside(&path, &root), Some(path.clone()));
+        assert!(delete_inside(&path, &root).is_err(), "held files stay");
     }
 
     #[test]

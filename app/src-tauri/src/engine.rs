@@ -18,7 +18,7 @@ use crate::native;
 use crate::pending;
 use crate::providers::{self, Kind, Provider, PROVIDERS};
 use crate::report;
-use crate::safety::is_allowed;
+use crate::safety::resolve;
 use crate::state::{self, LastClean, QueuedFile, RunSummary};
 use crate::system;
 
@@ -51,11 +51,15 @@ impl Live {
     }
 }
 
-/// Folders for one provider, with anything the allow list refuses dropped.
+/// Folders for one provider, each at its real place with every link followed,
+/// and anything the allow list refuses dropped. Two paths that lead to the
+/// same folder, such as a library linked into two places, count once.
 fn targets(provider: &Provider, ctx: &Context) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
     (provider.resolve)(ctx)
         .into_iter()
-        .filter(|p| is_allowed(p, &ctx.system_drive, &ctx.windows_dir))
+        .filter_map(|p| resolve(&p, &ctx.system_drive, &ctx.windows_dir))
+        .filter(|p| seen.insert(p.to_string_lossy().to_ascii_lowercase()))
         .collect()
 }
 
@@ -486,6 +490,10 @@ fn clean_recycle_bin(preview: bool) -> Outcome {
     let after = system::recycle_bin();
     outcome.freed = before.bytes.saturating_sub(after.bytes);
     outcome.removed_files = before.items.saturating_sub(after.items) as u32;
+    // Whatever is still in the bin was not emptied, and the result says so
+    // instead of looking complete.
+    outcome.failed_files = after.items.min(before.items) as u32;
+    outcome.failed_bytes = after.bytes.min(before.bytes);
     outcome
 }
 
@@ -568,6 +576,8 @@ mod tests {
                 "thumbnails",
                 "discord",
                 "steamclient",
+                "steamlogs",
+                "nvidiaapp",
                 "battlenet",
                 "epic",
                 "ubisoft",
@@ -873,6 +883,25 @@ mod tests {
             m.temp_fresh.exists(),
             "a file changed minutes ago may belong to a running installer"
         );
+    }
+
+    #[test]
+    fn the_nvidia_cache_in_temp_belongs_to_the_nvidia_row_only() {
+        let m = fake_machine();
+        let nv_temp = m.ctx.profiles[0].join(r"AppData\Local\Temp\NVIDIA Corporation\NV_Cache");
+        let shader = nv_temp.join("old.bin");
+        put(&shader, 700);
+        make_old(&shader);
+
+        let result = do_scan(&m, &[]);
+        let by = |id: &str| result.providers.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(by("nvidia").bytes, 1500 + 700);
+        // Only the day-old temp file. Before, the 700 bytes counted here too.
+        assert_eq!(by("temp").bytes, 60, "counted once, under NVIDIA");
+
+        let run = do_clean(&m, &["temp"], false);
+        assert_eq!(run.result.freed, 60);
+        assert!(shader.exists(), "the Temp row leaves NVIDIA's cache alone");
     }
 
     #[test]

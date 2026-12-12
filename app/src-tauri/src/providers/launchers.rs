@@ -59,8 +59,43 @@ pub(super) fn battlenet(ctx: &Context) -> Vec<PathBuf> {
     ))
 }
 
+/// The web cache under the profile, plus the library artwork and web
+/// responses in the install folder. The install folder is one of the
+/// libraries, and the others have no appcache, so they drop out.
 pub(super) fn steam_client(ctx: &Context) -> Vec<PathBuf> {
-    existing(under_profiles(ctx, &[r"AppData\Local\Steam\htmlcache"]))
+    let mut paths = under_profiles(ctx, &[r"AppData\Local\Steam\htmlcache"]);
+    for lib in &ctx.steam_libraries {
+        paths.push(lib.join("appcache").join("httpcache"));
+        paths.push(lib.join("appcache").join("librarycache"));
+    }
+    existing(paths)
+}
+
+/// Steam client crash dumps and logs, in the install folder only.
+pub(super) fn steam_logs(ctx: &Context) -> Vec<PathBuf> {
+    existing(
+        ctx.steam_libraries
+            .iter()
+            .flat_map(|lib| [lib.join("dumps"), lib.join("logs")])
+            .collect(),
+    )
+}
+
+/// The two disk caches of the NVIDIA App and its overlay. Everything else in
+/// `CefCache\Default` is the app's browser profile, login included.
+pub(super) fn nvidia_app(ctx: &Context) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for app in ["NVIDIA App", "NVIDIA Overlay"] {
+        for cache in ["Cache", "Code Cache"] {
+            paths.extend(under_profiles(
+                ctx,
+                &[&format!(
+                    r"AppData\Local\NVIDIA Corporation\{app}\CefCache\Default\{cache}"
+                )],
+            ));
+        }
+    }
+    existing(paths)
 }
 
 pub(super) fn ea(ctx: &Context) -> Vec<PathBuf> {

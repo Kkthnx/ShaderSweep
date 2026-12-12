@@ -3,10 +3,9 @@
 
 use std::fs;
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// True for symlinks and junctions, which this app never walks through.
@@ -14,10 +13,34 @@ pub fn is_reparse(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Whether the entry is a directory by its attribute bit. `Metadata::is_dir`
-/// answers false for a junction, but removing one needs `remove_dir`.
-pub fn has_dir_attribute(meta: &fs::Metadata) -> bool {
-    meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+/// `path` without the `\\?\` prefix Windows puts on resolved paths, so it
+/// compares and displays like the paths the providers build. A path that is
+/// not valid Unicode is returned as it is.
+pub fn plain(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// True when `child` lies somewhere below `root`, never `root` itself.
+/// Both are expected to be resolved already. Case is ignored the way NTFS
+/// ignores it for the names this app deals with.
+pub fn is_inside(child: &Path, root: &Path) -> bool {
+    let child: Vec<_> = child.components().collect();
+    let root: Vec<_> = root.components().collect();
+    child.len() > root.len()
+        && child.iter().zip(&root).all(|(c, r)| {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&r.as_os_str().to_string_lossy())
+        })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +57,9 @@ pub struct Eligible {
     pub min_age: Option<Duration>,
     /// Remove only files whose name passes, and do not enter subfolders.
     pub file_filter: Option<fn(&str) -> bool>,
+    /// Leave these folders, found directly in the folder being cleared, to
+    /// another row.
+    pub skip_folder: Option<fn(&str) -> bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,9 +90,11 @@ impl Eligible {
         Verdict::Remove
     }
 
-    /// A filtered clear is flat, so a subfolder is never entered.
-    pub fn enters_folders(&self) -> bool {
-        self.file_filter.is_none()
+    /// Whether the subfolder `name`, found directly inside the folder being
+    /// cleared when `at_top` is true, is entered. A filtered clear is flat,
+    /// so it enters none.
+    pub fn enters(&self, name: &str, at_top: bool) -> bool {
+        self.file_filter.is_none() && !(at_top && self.skip_folder.is_some_and(|skip| skip(name)))
     }
 }
 
@@ -82,6 +110,7 @@ pub fn dir_size_where(root: &Path, eligible: &Eligible) -> Size {
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        let at_top = dir == root;
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -93,7 +122,7 @@ pub fn dir_size_where(root: &Path, eligible: &Eligible) -> Size {
                 continue;
             }
             if meta.is_dir() {
-                if eligible.enters_folders() {
+                if eligible.enters(&entry.file_name().to_string_lossy(), at_top) {
                     stack.push(entry.path());
                 }
                 continue;
@@ -135,6 +164,32 @@ mod tests {
                 files: 2
             }
         );
+    }
+
+    #[test]
+    fn plain_drops_only_the_verbatim_prefix() {
+        assert_eq!(plain(Path::new(r"\\?\C:\a\b")), PathBuf::from(r"C:\a\b"));
+        assert_eq!(
+            plain(Path::new(r"\\?\UNC\nas\games\x")),
+            PathBuf::from(r"\\nas\games\x")
+        );
+        assert_eq!(plain(Path::new(r"C:\a")), PathBuf::from(r"C:\a"));
+    }
+
+    #[test]
+    fn inside_means_strictly_below() {
+        let root = Path::new(r"C:\Users\a\AppData\Local\NVIDIA\DXCache");
+        assert!(is_inside(&root.join("x.nvph"), root));
+        assert!(is_inside(
+            Path::new(r"c:\users\A\appdata\local\nvidia\dxcache\sub\y"),
+            root
+        ));
+        assert!(!is_inside(root, root));
+        assert!(!is_inside(
+            Path::new(r"C:\Users\a\AppData\Local\NVIDIA\DXCacheOld\x"),
+            root
+        ));
+        assert!(!is_inside(Path::new(r"C:\Windows\System32\x"), root));
     }
 
     #[test]

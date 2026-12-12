@@ -12,7 +12,7 @@ use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crate::fsutil::{has_dir_attribute, is_reparse, Eligible, Verdict};
+use crate::fsutil::{is_reparse, Eligible, Verdict};
 use crate::native;
 use crate::pending;
 
@@ -88,25 +88,6 @@ pub struct Tick<'a> {
     pub current: &'a Path,
 }
 
-fn remove_file(path: &Path) -> std::io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            // Cache files are sometimes read only. Clear that and try once more.
-            if let Ok(meta) = fs::metadata(path) {
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(path, perms);
-                    return fs::remove_file(path);
-                }
-            }
-            Err(first)
-        }
-    }
-}
-
 /// What became of one file.
 #[derive(Debug, PartialEq, Eq)]
 enum Removal {
@@ -116,15 +97,22 @@ enum Removal {
     /// is not stuck either, so it is counted as neither and never queued.
     AlreadyGone,
     Stuck,
+    /// It turned out to live outside the folder being cleared, because a
+    /// folder above it was swapped for a link. Left alone, counted as failed
+    /// and never queued.
+    Refused,
 }
 
-fn try_remove(path: &Path) -> Removal {
-    let settle = |result: std::io::Result<()>| match result {
-        Ok(()) => Some(Removal::Removed),
+/// Removes one entry below `root`, which must be the folder's real place.
+/// Read only files go too.
+fn try_remove(path: &Path, root: &Path) -> Removal {
+    let settle = |result: std::io::Result<native::Delete>| match result {
+        Ok(native::Delete::Done) => Some(Removal::Removed),
+        Ok(native::Delete::Outside) => Some(Removal::Refused),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Removal::AlreadyGone),
         Err(_) => None,
     };
-    let first = remove_file(path);
+    let first = native::delete_inside(path, root);
     let denied = matches!(&first, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
     if let Some(done) = settle(first) {
         return done;
@@ -137,7 +125,7 @@ fn try_remove(path: &Path) -> Removal {
         // reports a sharing violation instead, so only this error is looked
         // at twice and a truly stuck file costs no more than a short wait.
         thread::sleep(Duration::from_millis(2));
-        if let Some(done) = settle(remove_file(path)) {
+        if let Some(done) = settle(native::delete_inside(path, root)) {
             return done;
         }
     }
@@ -177,11 +165,24 @@ struct Running<'a> {
     on_tick: &'a mut (dyn FnMut(&Tick) + Send),
 }
 
+/// Counts one file that is left behind and will not be queued.
+fn count_failed(out: &mut Outcome, path: PathBuf, len: u64) {
+    out.failed_files += 1;
+    out.failed_bytes += len;
+    if out.failed_samples.len() < SAMPLE_LIMIT {
+        out.failed_samples.push(path);
+    }
+}
+
 /// Deletes everything inside `root` and keeps `root` itself, so the driver
 /// refills the same folder. Links inside are removed without being followed.
 ///
 /// One thread walks the folder and hands files to a few others that delete
 /// them, so deleting starts at once and a huge folder is never held in memory.
+///
+/// Every delete checks through its own handle that the entry still lies in
+/// `root`, so a subfolder swapped for a link while the walk runs can never
+/// send a delete outside it.
 pub fn clear_contents(
     root: &Path,
     options: &Options,
@@ -190,12 +191,20 @@ pub fn clear_contents(
     let mut out = Outcome::default();
     let mut dirs: Vec<PathBuf> = Vec::new();
 
+    // A missing folder, or one that is itself a link, has nothing to clear.
+    let Ok(root) = native::real_folder(root) else {
+        return out;
+    };
+    let root = root.as_path();
+
     let running = Mutex::new(Running {
         freed: 0,
         files: 0,
         on_tick,
     });
     let stuck: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+    let refused: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+    let mut links_removed = 0u32;
     let stopped = AtomicBool::new(false);
     let (send, receive) = mpsc::sync_channel::<(PathBuf, u64)>(QUEUE_DEPTH);
     let receive = Mutex::new(receive);
@@ -213,11 +222,15 @@ pub fn clear_contents(
                     continue;
                 }
 
-                let removed = match try_remove(&path) {
+                let removed = match try_remove(&path, root) {
                     Removal::Removed => true,
                     Removal::AlreadyGone => continue,
                     Removal::Stuck => {
                         locked(&stuck).push((path.clone(), len));
+                        false
+                    }
+                    Removal::Refused => {
+                        locked(&refused).push((path.clone(), len));
                         false
                     }
                 };
@@ -238,6 +251,7 @@ pub fn clear_contents(
 
         let mut stack = vec![root.to_path_buf()];
         'walk: while let Some(dir) = stack.pop() {
+            let at_top = dir == root;
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -248,28 +262,26 @@ pub fn clear_contents(
                 }
 
                 let path = entry.path();
+                // Read from the folder listing, so a link reports itself here,
+                // not what it points to.
                 let Ok(meta) = entry.metadata() else {
                     continue;
                 };
+                let link = is_reparse(&meta);
 
-                if is_reparse(&meta) {
-                    // Remove the link itself and leave whatever it points at alone.
-                    let _ = if has_dir_attribute(&meta) {
-                        fs::remove_dir(&path)
-                    } else {
-                        fs::remove_file(&path)
-                    };
-                    continue;
-                }
-
-                if meta.is_dir() {
-                    if options.eligible.enters_folders() {
+                if meta.is_dir() && !link {
+                    if options
+                        .eligible
+                        .enters(&entry.file_name().to_string_lossy(), at_top)
+                    {
                         dirs.push(path.clone());
                         stack.push(path);
                     }
                     continue;
                 }
 
+                // A link passes the same name filter and age rule as a file,
+                // so a filtered or age limited clean leaves other links alone.
                 match options
                     .eligible
                     .judge(&entry.file_name().to_string_lossy(), &meta)
@@ -280,6 +292,17 @@ pub fn clear_contents(
                         continue;
                     }
                     Verdict::Remove => {}
+                }
+
+                if link {
+                    // Only the link goes, never what it points at. It holds no
+                    // data, so it frees nothing and is never queued.
+                    match try_remove(&path, root) {
+                        Removal::Removed => links_removed += 1,
+                        Removal::AlreadyGone => {}
+                        Removal::Stuck | Removal::Refused => count_failed(&mut out, path, 0),
+                    }
+                    continue;
                 }
 
                 let _ = send.send((path, meta.len()));
@@ -293,34 +316,45 @@ pub fn clear_contents(
     out.cancelled |= stopped.load(Ordering::Relaxed);
     let totals = running.into_inner().unwrap_or_else(PoisonError::into_inner);
     out.freed = totals.freed;
-    out.removed_files = totals.files;
+    out.removed_files = totals.files + links_removed;
     let locked_files = stuck.into_inner().unwrap_or_else(PoisonError::into_inner);
-
-    // Deepest first, so a folder is empty by the time it is removed.
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for dir in dirs {
-        let _ = fs::remove_dir(dir);
+    for (path, len) in refused.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        count_failed(&mut out, path, len);
     }
 
-    // A stopped run leaves the locked files alone instead of queueing them.
+    // Deepest first, so a folder is empty by the time it is removed. One that
+    // still holds a locked file stays, which is expected.
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for dir in dirs {
+        let _ = native::delete_inside(&dir, root);
+    }
+
+    // A stopped run leaves the locked files alone instead of queueing them,
+    // but still reports them, so the result does not look cleaner than it is.
     if out.cancelled {
+        for (path, len) in locked_files {
+            count_failed(&mut out, path, len);
+        }
         return out;
     }
 
     for (path, len) in locked_files {
+        // The queue is carried out by path at the next start, so queue only a
+        // file proven to be inside the folder right now, under its real path
+        // with no link in it.
+        let Some(real) = native::located_inside(&path, root) else {
+            count_failed(&mut out, path, len);
+            continue;
+        };
         let already = options
             .pending
-            .contains(&pending::normalize(&path.to_string_lossy()));
-        if options.queue_locked && (already || native::delete_on_reboot(&path)) {
+            .contains(&pending::normalize(&real.to_string_lossy()));
+        if options.queue_locked && (already || native::delete_on_reboot(&real)) {
             out.queued_files += 1;
             out.queued_bytes += len;
-            out.queued_paths.push((path, len));
+            out.queued_paths.push((real, len));
         } else {
-            out.failed_files += 1;
-            out.failed_bytes += len;
-            if out.failed_samples.len() < SAMPLE_LIMIT {
-                out.failed_samples.push(path);
-            }
+            count_failed(&mut out, real, len);
         }
     }
 
@@ -520,12 +554,13 @@ mod tests {
     #[test]
     fn a_file_that_is_already_gone_is_not_a_failure() {
         let dir = tempfile::tempdir().unwrap();
+        let root = native::real_folder(dir.path()).unwrap();
         assert_eq!(
-            try_remove(&dir.path().join("never-existed.bin")),
+            try_remove(&root.join("never-existed.bin"), &root),
             Removal::AlreadyGone
         );
         assert_eq!(
-            try_remove(&dir.path().join("no-such-folder").join("x.bin")),
+            try_remove(&root.join("no-such-folder").join("x.bin"), &root),
             Removal::AlreadyGone
         );
     }
@@ -643,6 +678,19 @@ mod tests {
         );
     }
 
+    /// mklink /J needs no special privilege.
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(made, "could not create the test junction");
+    }
+
     #[test]
     fn never_follows_a_junction_out_of_the_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -652,25 +700,87 @@ mod tests {
         let root = dir.path().join("DXCache");
         fs::create_dir_all(&root).unwrap();
         let link = root.join("link");
+        junction(&link, &outside);
 
-        // mklink /J needs no special privilege.
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&outside)
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(made, "could not create the test junction");
-
-        quiet(&root);
+        let out = quiet(&root);
 
         assert!(
             outside.join("keep.txt").exists(),
             "the junction target was deleted"
         );
-        assert!(!link.exists());
+        assert!(fs::symlink_metadata(&link).is_err(), "the link is gone");
+        assert_eq!(out.removed_files, 1, "the link is counted");
+        assert_eq!(out.freed, 0, "a link frees nothing");
+        assert_eq!(out.failed_files, 0);
+    }
+
+    #[test]
+    fn a_filtered_clean_leaves_links_it_was_not_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+        let root = dir.path().join("Explorer");
+        file(&root.join("thumbcache_256.db"), 10);
+        let link = root.join("Recent");
+        junction(&link, &outside);
+
+        let out = run_with(&root, |o| {
+            o.eligible.file_filter =
+                Some(|name| name.starts_with("thumbcache_") && name.ends_with(".db"));
+        });
+
+        assert_eq!(out.freed, 10);
+        assert!(
+            fs::symlink_metadata(&link).is_ok(),
+            "a link the filter does not name stays"
+        );
+    }
+
+    #[test]
+    fn a_fresh_link_is_kept_by_the_age_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+        let root = dir.path().join("Temp");
+        fs::create_dir_all(&root).unwrap();
+        let link = root.join("in-use");
+        junction(&link, &outside);
+
+        let out = run_with(&root, |o| {
+            o.eligible.min_age = Some(Duration::from_secs(86_400))
+        });
+
+        assert_eq!(out.skipped_recent, 1);
+        assert!(fs::symlink_metadata(&link).is_ok());
+    }
+
+    #[test]
+    fn a_file_reached_through_a_swapped_folder_is_refused_not_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("precious");
+        file(&outside.join("keep.txt"), 7);
+        let root = dir.path().join("DXCache");
+        fs::create_dir_all(&root).unwrap();
+        let real = native::real_folder(&root).unwrap();
+        junction(&real.join("sub"), &outside);
+
+        // The walk never enters a link, so this plays the walk having listed
+        // `sub` as a plain folder just before it was swapped.
+        let through = real.join("sub").join("keep.txt");
+        assert_eq!(try_remove(&through, &real), Removal::Refused);
+        assert!(outside.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_itself_a_link_is_not_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("precious");
+        file(&outside.join("keep.txt"), 7);
+        let root = dir.path().join("DXCache");
+        junction(&root, &outside);
+
+        assert_eq!(quiet(&root), Outcome::default());
+        assert!(outside.join("keep.txt").exists());
     }
 
     #[test]

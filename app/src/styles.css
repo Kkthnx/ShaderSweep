@@ -4,6 +4,8 @@
   --panel-2: #151d27;
   --line: #1c2735;
   --line-strong: #2a3a4e;
+  /* Edges of controls you operate, kept at 3:1 or more against every surface. */
+  --control-edge: #5a6d85;
   --text: #e8eef6;
   --muted: #8a9bb0;
   --faint: #7a8ba2;
@@ -159,6 +161,9 @@ button {
 
 #notice {
   display: grid;
+  /* A plain 1fr column grows to fit its widest line, which at high zoom
+     pushed notices past the window edge. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   margin-top: 12px;
 }
@@ -323,9 +328,10 @@ button {
   cursor: default;
 }
 
+/* Dimmed by colour, not opacity, so the text still reads at 4.5:1. */
 .is-missing .label,
 .is-missing .blurb {
-  opacity: 0.5;
+  color: var(--faint);
 }
 
 /* The real checkbox is invisible but still focusable. It must sit inside its
@@ -348,7 +354,7 @@ button {
   place-items: center;
   width: 22px;
   height: 22px;
-  border: 1.5px solid var(--line-strong);
+  border: 1.5px solid var(--control-edge);
   border-radius: 7px;
   background: var(--panel);
   color: transparent;
@@ -592,7 +598,7 @@ button {
   width: 38px;
   height: 22px;
   padding: 0;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--control-edge);
   border-radius: 999px;
   background: var(--panel-2);
   cursor: pointer;

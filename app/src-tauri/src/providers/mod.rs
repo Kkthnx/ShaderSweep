@@ -16,10 +16,12 @@ mod launchers;
 
 use self::gpu::{amd, intel, nvidia, steam_shaders, windows_d3d};
 use self::housekeeping::{
-    delivery_optimization, error_reports, gpu_dumps, installers, is_thumbnail_database, prefetch,
-    temp_files, thumbnails, windows_update,
+    delivery_optimization, error_reports, gpu_dumps, installers, is_owned_by_another_row,
+    is_thumbnail_database, prefetch, temp_files, thumbnails, windows_update,
 };
-use self::launchers::{battlenet, discord, ea, epic, gog, steam_client, ubisoft, wow};
+use self::launchers::{
+    battlenet, discord, ea, epic, gog, nvidia_app, steam_client, steam_logs, ubisoft, wow,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -52,6 +54,9 @@ pub struct Provider {
     pub min_age_hours: Option<u64>,
     /// Remove only files whose name passes. Folders are not entered.
     pub file_filter: Option<fn(&str) -> bool>,
+    /// Subfolders, by name, that this row leaves to another row, so a file is
+    /// never counted twice or cleared by the wrong row.
+    pub skip_folder: Option<fn(&str) -> bool>,
     pub note: Option<&'static str>,
     /// A plain warning shown on the row itself, for anything hard to undo.
     pub caution: Option<&'static str>,
@@ -64,6 +69,7 @@ impl Provider {
         Eligible {
             min_age: self.min_age_hours.map(|h| Duration::from_secs(h * 3600)),
             file_filter: self.file_filter,
+            skip_folder: self.skip_folder,
         }
     }
 }
@@ -122,6 +128,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: true,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: Some(
             "A few index files are held by the display driver. Those are queued for your next restart.",
         ),
@@ -142,6 +149,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: true,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: SHADER_ABOUT,
@@ -160,6 +168,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: true,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: SHADER_ABOUT,
@@ -178,6 +187,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: true,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "Shaders Windows compiled for DirectX games and apps on any GPU. Windows versions it by driver and rebuilds it on demand.",
@@ -196,6 +206,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: true,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "Shaders Steam downloaded or compiled for a game. Steam fetches or rebuilds them the next time that game starts. On Windows these folders are usually small.",
@@ -220,6 +231,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "Discord's Cache, Code Cache and GPU cache folders. Clearing them does not log you out or touch messages, servers or friends, which live on Discord's servers. Close Discord first for a full clean.",
@@ -238,6 +250,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "The webcache folders Epic's own support page tells you to delete to fix launcher display problems and slow downloads. Installed games and progress are not affected. Close the launcher first.",
@@ -256,6 +269,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "Only the Cache and BrowserCaches folders. Your account folder, game installs and the Agent that manages updates are left alone. Close Battle.net first.",
@@ -274,10 +288,49 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
-        about: "The htmlcache folder, which is what Steam's own Delete web browser cache button in Settings clears. Your games are not affected. Close Steam first.",
+        about: "The htmlcache folder, which is what Steam's own Delete web browser cache button in Settings clears, plus the library artwork and web responses in appcache, which Steam downloads again. Your games, settings and login are not affected. Close Steam first.",
         resolve: steam_client,
+    },
+    Provider {
+        id: "steamlogs",
+        label: "Steam logs and crash dumps",
+        blurb: "Text logs and crash reports the Steam client keeps writing.",
+        group: "launchers",
+        kind: Kind::Folders,
+        vendor: None,
+        default_on: false,
+        is_shader_cache: false,
+        processes: &["steam.exe", "steamwebhelper.exe"],
+        queue_ok: false,
+        min_age_hours: None,
+        file_filter: None,
+        skip_folder: None,
+        note: None,
+        caution: Some("Keep these if Steam support may ask for them."),
+        about: "The logs and dumps folders in the Steam install folder. Steam writes new ones as it runs. Games, settings and your login are not affected. Close Steam first.",
+        resolve: steam_logs,
+    },
+    Provider {
+        id: "nvidiaapp",
+        label: "NVIDIA App web cache",
+        blurb: "Saved pages and scripts behind the NVIDIA App and its overlay.",
+        group: "launchers",
+        kind: Kind::Folders,
+        vendor: None,
+        default_on: true,
+        is_shader_cache: false,
+        processes: &["NVIDIA App.exe", "NVIDIA Overlay.exe"],
+        queue_ok: false,
+        min_age_hours: None,
+        file_filter: None,
+        skip_folder: None,
+        note: None,
+        caution: None,
+        about: "Only the Cache and Code Cache folders inside CefCache. Your sign in, settings, DLSS overrides and the driver itself are not touched.",
+        resolve: nvidia_app,
     },
     Provider {
         id: "ea",
@@ -292,6 +345,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "The EA Desktop cache folder. EA's own App recovery option clears the same cache. Close the EA app first.",
@@ -310,6 +364,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "Only the cache folders. The games and savegames folders next to them are never touched. Close Ubisoft Connect first.",
@@ -328,6 +383,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "The webcache folders, which hold Galaxy's browser data. Installed games and saves are not affected. Close Galaxy first.",
@@ -352,6 +408,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: Some(
             "The first login afterwards re-downloads item and quest data, so it loads slower once.",
         ),
@@ -373,6 +430,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: Some(24),
         file_filter: None,
+        skip_folder: Some(is_owned_by_another_row),
         note: Some(
             "Files changed in the last 24 hours are skipped, so a running installer is not pulled out from under itself.",
         ),
@@ -393,6 +451,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: true,
         min_age_hours: None,
         file_filter: Some(is_thumbnail_database),
+        skip_folder: None,
         note: None,
         caution: None,
         about: "Only the thumbcache database files. Explorer rebuilds them as you open folders, so the first visit to a folder of pictures is a little slower.",
@@ -411,6 +470,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: true,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: None,
         about: "Disk Cleanup lists these as Delivery Optimization Files. Windows downloads again only what it needs, and clearing them does not affect Windows Update.",
@@ -429,6 +489,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: Some(
             "Skip this while an update is downloading or installing. Windows downloads again whatever it still needs.",
         ),
@@ -449,6 +510,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: Some(
             "This does not make anything faster. Apps start slightly slower the first time afterwards.",
@@ -469,6 +531,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: Some("Keep these if you are chasing a crash. They are the evidence."),
         about: "The CrashDumps folder and the Windows Error Reporting archive and queue, which Disk Cleanup lists as Windows Error Reports.",
@@ -487,6 +550,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: Some("Keep these if a driver vendor or Microsoft support may ask for one."),
         about: "The LiveKernelReports folder. A single dump from a GPU timeout can be several gigabytes. Removing them does not affect the driver or stability.",
@@ -505,6 +569,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: Some("This permanently deletes your files. It cannot be undone."),
         about: "Emptied through Windows itself, exactly as the Empty Recycle Bin command does.",
@@ -523,6 +588,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: None,
         caution: Some(
             "These logs are the record of what went wrong. Clearing them cannot be undone.",
@@ -543,6 +609,7 @@ pub const PROVIDERS: &[Provider] = &[
         queue_ok: false,
         min_age_hours: None,
         file_filter: None,
+        skip_folder: None,
         note: Some("Skip this while a driver install is running."),
         caution: None,
         about: "Only needed to reinstall or roll back that driver without downloading it again. Nothing the driver uses while running lives here.",
@@ -585,6 +652,7 @@ mod tests {
             "recyclebin",
             "eventlogs",
             "wow",
+            "steamlogs",
         ] {
             assert!(
                 PROVIDERS
@@ -661,6 +729,10 @@ mod tests {
             r"AppData\Local\Microsoft\Windows\Explorer",
             r"AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
             r"AppData\Local\CrashDumps",
+            r"AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache\Default\Cache",
+            r"AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache\Default\Code Cache",
+            r"AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache\Default\Local Storage",
+            r"AppData\Local\NVIDIA Corporation\NVIDIA Overlay\CefCache\Default\Cache",
             // Look alikes that must never be picked up.
             r"AppData\Roaming\discord\Local Storage",
             r"AppData\Roaming\discord\IndexedDB",
@@ -694,8 +766,19 @@ mod tests {
         )
         .unwrap();
 
-        let lib = root.join("lib");
+        // Named like a real install, since the client rows match on it.
+        let lib = root.join("Steam");
         fs::create_dir_all(lib.join("steamapps").join("shadercache")).unwrap();
+        for rel in [
+            r"appcache\httpcache",
+            r"appcache\librarycache",
+            r"appcache\stats",
+            "dumps",
+            "logs",
+            "userdata",
+        ] {
+            fs::create_dir_all(lib.join(rel)).unwrap();
+        }
 
         let wow_root = root.join("World of Warcraft");
         fs::create_dir_all(wow_root.join("_retail_").join("Cache")).unwrap();

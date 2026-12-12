@@ -1,4 +1,5 @@
-//! The allow list. Nothing is deleted unless it passes `is_allowed`.
+//! The allow list. Nothing is deleted unless it passes `resolve`, which
+//! checks both the path as written and where it really leads.
 //!
 //! The frontend only ever sends provider ids, and the backend rebuilds every
 //! path itself, so this check is the single gate between a folder name and a
@@ -10,9 +11,9 @@
 //! the login lives, matches no rule at all.
 
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
-use crate::fsutil::is_reparse;
+use crate::fsutil::{is_reparse, plain};
 
 /// Path tails that only ever hold regenerable data. Components are matched
 /// from the end, ignoring case, and `*` matches any run of characters.
@@ -42,6 +43,19 @@ const RULES: &[&[&str]] = &[
     &["Battle.net", "Cache"],
     &["Battle.net", "BrowserCaches"],
     &["Steam", "htmlcache"],
+    // Library artwork and web responses Steam downloads again. The appcache
+    // root beside them holds appinfo.vdf and stats, which are not on this list.
+    &["Steam", "appcache", "httpcache"],
+    &["Steam", "appcache", "librarycache"],
+    // Steam client crash dumps and text logs. Diagnostic, so off by default.
+    &["Steam", "dumps"],
+    &["Steam", "logs"],
+    // The NVIDIA App and its overlay are Chromium based. Only the two disk
+    // caches go. Cookies, Local Storage and the rest of Default hold the login.
+    &["NVIDIA App", "CefCache", "Default", "Cache"],
+    &["NVIDIA App", "CefCache", "Default", "Code Cache"],
+    &["NVIDIA Overlay", "CefCache", "Default", "Cache"],
+    &["NVIDIA Overlay", "CefCache", "Default", "Code Cache"],
     &["EA Desktop", "Cache"],
     &["Ubisoft Game Launcher", "cache"],
     &["GOG.com", "Galaxy", "webcache"],
@@ -153,6 +167,29 @@ pub fn is_allowed(path: &Path, system_drive: &Path, windows_dir: &Path) -> bool 
         )
 }
 
+/// Where `path` really leads once every link in it is followed, if both the
+/// path as written and that real place pass the allow list.
+///
+/// A rule only reads folder names, and `is_allowed` only checks the last
+/// folder for a link. A parent such as `...\EA Desktop` swapped for a junction
+/// keeps the names right while sending the clean somewhere else, and every
+/// profile on the machine is cleaned, including other people's. Checking the
+/// real place closes that. A cache moved on purpose, such as a Steam library
+/// linked to another drive, still ends in the same names and still passes.
+///
+/// The clean then works on the real place, so a link swapped in above it
+/// later changes nothing.
+pub fn resolve(path: &Path, system_drive: &Path, windows_dir: &Path) -> Option<PathBuf> {
+    if !is_allowed(path, system_drive, windows_dir) {
+        return None;
+    }
+    let real = plain(&fs::canonicalize(path).ok()?);
+    // The exact paths are compared in the same resolved form, so a short
+    // 8.3 name or a different case in either one still matches.
+    let resolved = |p: &Path| fs::canonicalize(p).map_or_else(|_| p.to_path_buf(), |r| plain(&r));
+    is_allowed(&real, &resolved(system_drive), &resolved(windows_dir)).then_some(real)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,8 +274,34 @@ mod tests {
             r"C:\ProgramData\GOG.com\Galaxy\webcache",
             r"C:\Program Files (x86)\World of Warcraft\_retail_\Cache",
             r"C:\Program Files (x86)\World of Warcraft\_classic_era_\Cache",
+            r"C:\Program Files (x86)\Steam\appcache\httpcache",
+            r"C:\Program Files (x86)\Steam\appcache\librarycache",
+            r"C:\Program Files (x86)\Steam\dumps",
+            r"C:\Program Files (x86)\Steam\logs",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache\Default\Cache",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA app\CefCache\Default\Code Cache",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA Overlay\CefCache\Default\Cache",
         ] {
             assert!(allowed(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn never_allows_steam_state_or_the_nvidia_app_login() {
+        for p in [
+            r"C:\Program Files (x86)\Steam\appcache",
+            r"C:\Program Files (x86)\Steam\appcache\stats",
+            r"C:\Program Files (x86)\Steam\userdata",
+            r"C:\Program Files (x86)\Steam\config",
+            r"C:\Games\Foo\appcache\httpcache",
+            r"C:\Games\Foo\logs",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache\Default",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache\Default\Local Storage",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA App\CefCache\Default\Network",
+            r"C:\Users\a\AppData\Local\NVIDIA Corporation\NVIDIA app\NvBackend",
+        ] {
+            assert!(!allowed(p), "{p}");
         }
     }
 
@@ -312,6 +375,65 @@ mod tests {
         ] {
             assert!(!allowed(p), "{p}");
         }
+    }
+
+    /// mklink /J needs no special privilege.
+    fn junction(link: &Path, target: &Path) {
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(made, "could not create the test junction");
+    }
+
+    #[test]
+    fn a_parent_swapped_for_a_junction_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // Somewhere the user should never reach, with a folder named Cache.
+        let precious = dir.path().join("precious");
+        fs::create_dir_all(precious.join("Cache")).unwrap();
+
+        let local = dir.path().join(r"Users\b\AppData\Local");
+        junction(&local.join("Battle.net"), &precious);
+        let looks_fine = local.join(r"Battle.net\Cache");
+
+        assert!(
+            allowed(looks_fine.to_str().unwrap()),
+            "the text alone passes"
+        );
+        assert_eq!(resolve(&looks_fine, drive(), windows()), None);
+    }
+
+    #[test]
+    fn a_cache_moved_on_purpose_still_resolves_to_its_real_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_lib = dir.path().join(r"D\SteamLibrary\steamapps");
+        fs::create_dir_all(real_lib.join("shadercache")).unwrap();
+        let steam = dir.path().join(r"C\Steam");
+        junction(&steam.join("steamapps"), &real_lib);
+
+        let found = resolve(&steam.join(r"steamapps\shadercache"), drive(), windows())
+            .expect("a moved library is still a library");
+        let expected = plain(&fs::canonicalize(real_lib.join("shadercache")).unwrap());
+        assert_eq!(found, expected);
+        assert!(!found.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn a_missing_folder_does_not_resolve() {
+        assert_eq!(
+            resolve(
+                Path::new(r"Z:\no\such\AppData\Local\NVIDIA\DXCache"),
+                drive(),
+                windows()
+            ),
+            None
+        );
     }
 
     #[test]

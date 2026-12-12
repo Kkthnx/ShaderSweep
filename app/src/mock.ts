@@ -42,6 +42,8 @@ const SEEDS: Seed[] = [
   { id: "epic", label: "Epic Games Launcher cache", blurb: "The launcher's saved web pages and images.", group: "launchers", bytes: 241 * MB },
   { id: "battlenet", label: "Battle.net cache", blurb: "The Battle.net app's saved web content and downloaded data.", group: "launchers", bytes: 1.17 * GB },
   { id: "steamclient", label: "Steam client web cache", blurb: "The saved pages and images behind Steam's store, library and overlay.", group: "launchers", bytes: 830 * MB, running: mode === "running" ? ["steam.exe", "steamwebhelper.exe"] : [] },
+  { id: "steamlogs", label: "Steam logs and crash dumps", blurb: "Text logs and crash reports the Steam client keeps writing.", group: "launchers", bytes: 210 * MB, on: false, caution: "Keep these if Steam support may ask for them." },
+  { id: "nvidiaapp", label: "NVIDIA App web cache", blurb: "Saved pages and scripts behind the NVIDIA App and its overlay.", group: "launchers", bytes: 14 * MB },
   { id: "ubisoft", label: "Ubisoft Connect cache", blurb: "Saved web content from Ubisoft Connect.", group: "launchers", bytes: 682 * MB },
   { id: "wow", label: "World of Warcraft cache", blurb: "The Cache folder of each game version, such as retail, Classic and the PTR.", group: "launchers", bytes: 14 * MB, on: false, note: "The first login afterwards re-downloads item and quest data, so it loads slower once." },
   { id: "temp", label: "Temporary files", blurb: "Files apps left in your Temp folder and in Windows\\Temp.", group: "housekeeping", bytes: 135 * MB, note: "Files changed in the last 24 hours are skipped, so a running installer is not pulled out from under itself." },

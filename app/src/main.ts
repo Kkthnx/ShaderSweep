@@ -1,6 +1,7 @@
 import "./styles.css";
 import {
   copyText,
+  keepFocus,
   requestClean,
   runClean,
   runScan,
@@ -9,7 +10,7 @@ import {
   stopRestart,
 } from "./actions";
 import { onProgress, onScanStep, openLink, reveal } from "./bridge";
-import { $, el } from "./dom";
+import { $, announce, el } from "./dom";
 import { icons } from "./icons";
 import { render } from "./render";
 import {
@@ -72,12 +73,17 @@ document.addEventListener("click", (event) => {
   if (link?.dataset.link) void openLink(link.dataset.link as LinkName).catch(() => {});
 });
 
+// One timer, so a second click restarts the "Copied" moment instead of an
+// older timer cutting it short.
+let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+
 el.summary.addEventListener("click", async (event) => {
   if (!(event.target as HTMLElement).closest("#copy")) return;
   if (await copyText(state.result?.report ?? "")) {
     state.copied = true;
     renderSummary();
-    setTimeout(() => {
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
       state.copied = false;
       renderSummary();
     }, 1800);
@@ -103,9 +109,12 @@ el.notice.addEventListener("click", (event) => {
     state.phase = "ready";
     el.scroll.scrollTo({ top: 0 });
     render();
+    // The button that was pressed went away with its notice.
+    keepFocus();
   } else if (action === "dismiss-settled") {
     state.settled = null;
     renderNotice();
+    keepFocus();
   }
 });
 
@@ -148,7 +157,15 @@ el.list.addEventListener("click", (event) => {
 
   const open = target.closest<HTMLElement>("[data-open]");
   if (open?.dataset.open) {
-    void reveal(open.dataset.open).catch(() => {});
+    const path = open.dataset.open;
+    // A folder a clean or another app removed cannot be opened. Say so on
+    // the button instead of doing nothing.
+    void reveal(path).catch(() => {
+      if (!(open instanceof HTMLButtonElement) || !open.isConnected) return;
+      open.textContent = "Not found";
+      open.disabled = true;
+      announce(`${path} could not be opened. It may have been removed.`);
+    });
     return;
   }
 

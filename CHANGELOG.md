@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **NVIDIA App web cache.** The Cache and Code Cache folders of the NVIDIA App and its overlay, 14 MB on the test PC. The rest of their browser profile, where the sign in lives, is not touched, and neither are DLSS overrides or the NVIDIA App's own data.
+- **Steam library artwork and web responses.** The Steam client row now also clears `appcache\librarycache` and `appcache\httpcache`, which Steam downloads again. That was 331 MB on the test PC. `appinfo.vdf` and `stats` beside them stay.
+- **Steam logs and crash dumps**, off by default like the other diagnostic rows. 210 MB on the test PC.
+
+### Fixed
+
+- **The Temp row no longer counts or clears NVIDIA's cache.** Older drivers keep NV_Cache under `Temp\NVIDIA Corporation`, so those bytes showed in both the NVIDIA row and the Temp row and the total was too high. The Temp row also cleared them when NVIDIA was unticked. They now belong to the NVIDIA row only.
+- **A damaged `state.json` is kept as `state.json.bad`** instead of being replaced without a word, since it holds the total freed and the files waiting for a restart. The window and a scheduled command line run now take turns writing it, so one can no longer overwrite the other.
+- **Files with very long paths can be queued for a restart.** A locked file deeper than 260 characters was deleted fine when free but reported as failed when it needed the restart queue.
+- **Stopping a clean, or a Recycle Bin that did not empty, is reported honestly.** Locked files found before the stop now count as left behind, and items still in the bin count as failed, so neither result looks more complete than it was.
+- On the result screen the drive line reads `C: 8.27 GB more free` instead of `C:8.27 GB`.
+- The restart dialog opens with **Not now** focused, so pressing Enter cannot start the countdown by accident.
+- A rescan still running after a clean can no longer replace the numbers of a newer scan or clean.
+- Keyboard focus moves to the main button when the control you used goes away, such as **Dismiss**, **Switch to a real clean** or a ticked row that becomes disabled at the start of a clean. Before, it dropped to the page.
+- **Open** on a folder that no longer exists now says **Not found** instead of doing nothing.
+- A second **Copy report** click inside two seconds no longer has its "Copied" label cut short.
+- Checkbox and switch borders now meet the 3:1 contrast minimum, and rows for caches that were not found are dimmed by colour so their text stays readable. Notices no longer run past the window edge at high zoom, and each one has a name for screen readers.
+
+- **A folder swapped for a link above a cache can no longer steer a clean somewhere else.** The allow list read only the folder names in a path and checked only the last folder for a link. Because every profile on the PC is cleaned, another user could turn a folder such as `EA Desktop` into a junction and the clean would empty a `Cache` folder wherever it pointed. Each cache is now followed to its real place and that place must pass the allow list too. A cache moved on purpose, such as a Steam library linked to another drive, still ends in the same folder names and is still cleaned. Two paths that lead to the same folder are now counted once.
+- **Every delete now proves where the file is before it goes.** A subfolder swapped for a link while a clean was running could send deletes outside the cache, because each file was deleted by its path after the walk had looked at it. Each file is now opened without following links, checked to lie inside the cache through that same handle, and deleted through it. A file that turns out to be elsewhere is left alone and counted as failed. A locked file is only queued for the next restart after the same check, under its real path. Clearing 50,000 files takes about 2.1 s instead of 1.9 s for this.
+- **Links inside a cache follow the same rules as files.** The thumbnail clean removed any link in the Explorer folder, and the Temp clean removed links only minutes old despite the one day rule. A link is now removed only if its name and age pass, it is counted, and a link that cannot be removed is reported instead of ignored.
+
 ## 2.3.1
 
 ### Changed

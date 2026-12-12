@@ -11,6 +11,12 @@ pub(super) fn temp_files(ctx: &Context) -> Vec<PathBuf> {
     existing(paths)
 }
 
+/// Older NVIDIA drivers keep NV_Cache under `Temp\NVIDIA Corporation`. That
+/// is the NVIDIA row's, so the Temp row neither counts nor clears it.
+pub(super) fn is_owned_by_another_row(name: &str) -> bool {
+    name.eq_ignore_ascii_case("NVIDIA Corporation")
+}
+
 pub(super) fn is_thumbnail_database(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.starts_with("thumbcache_") && name.ends_with(".db")

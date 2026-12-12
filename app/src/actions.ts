@@ -12,7 +12,30 @@ export function fail(error: unknown): void {
   render();
 }
 
+/**
+ * Counts scans and cleans. A scan answer is only used if nothing newer has
+ * started since, so a slow background rescan can never replace the numbers a
+ * later scan or a running clean depends on.
+ */
+let generation = 0;
+
+/**
+ * When the control that had focus disappears or is disabled by a redraw,
+ * focus would fall back to the page. Put it on the main button instead, which
+ * is what the keyboard user wants next.
+ */
+export function keepFocus(): void {
+  const active = document.activeElement as HTMLElement | null;
+  const lost =
+    !active ||
+    active === document.body ||
+    !active.isConnected ||
+    (active as HTMLButtonElement).disabled === true;
+  if (lost) el.go.focus({ preventScroll: true });
+}
+
 export async function runScan(): Promise<void> {
+  const mine = ++generation;
   state.phase = "scanning";
   state.result = null;
   state.copied = false;
@@ -22,6 +45,7 @@ export async function runScan(): Promise<void> {
 
   try {
     const data = await scan();
+    if (mine !== generation) return;
     state.scan = data;
     if (data.queueCheck?.restarted) state.settled = data.queueCheck;
     state.selected = defaultSelection(data);
@@ -36,7 +60,7 @@ export async function runScan(): Promise<void> {
         : "Scan finished. Your caches are already empty.",
     );
   } catch (error) {
-    fail(error);
+    if (mine === generation) fail(error);
   }
 }
 
@@ -57,6 +81,8 @@ export async function runClean(): Promise<void> {
   const ids = chosen().map((p) => p.id);
   if (ids.length === 0) return;
 
+  // Any scan still running is now out of date.
+  const mine = ++generation;
   state.phase = "cleaning";
   state.progress.clear();
   state.activity = [];
@@ -67,6 +93,8 @@ export async function runClean(): Promise<void> {
   state.startedAt = Date.now();
   state.now = state.startedAt;
   render();
+  // The ticked checkbox that had focus is now disabled.
+  keepFocus();
   // The running total and the file feed sit at the top. A list scrolled down
   // would hide them for the whole run.
   el.scroll.scrollTo({ top: 0 });
@@ -91,6 +119,7 @@ export async function runClean(): Promise<void> {
     // Refresh the driver record and sizes without leaving the result screen.
     scan()
       .then((fresh) => {
+        if (mine !== generation) return;
         state.scan = fresh;
         render();
       })
