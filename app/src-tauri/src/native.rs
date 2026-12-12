@@ -9,7 +9,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_FOUND,
+    ERROR_NOT_SUPPORTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, GetDiskFreeSpaceExW,
@@ -93,7 +94,15 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
             )
         } as usize;
         if len == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // Another program deleted the file after it was opened here, so
+            // it has no name left. Seen in about 1 of 1,000 runs of a test
+            // that races a delete, more on a slower machine. It is gone, not
+            // stuck.
+            if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            return Err(error);
         }
         // Too small a buffer returns the size needed, nul included.
         if len < buf.len() {

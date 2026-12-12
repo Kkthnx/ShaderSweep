@@ -343,6 +343,12 @@ pub fn clear_contents(
         // file proven to be inside the folder right now, under its real path
         // with no link in it.
         let Some(real) = native::located_inside(&path, root) else {
+            // Released and deleted by its owner since, so neither stuck nor
+            // queued.
+            if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
             count_failed(&mut out, path, len);
             continue;
         };
