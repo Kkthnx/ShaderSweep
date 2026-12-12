@@ -166,6 +166,9 @@ el.list.addEventListener("click", (event) => {
     void reveal(path).catch(() => {
       if (!(open instanceof HTMLButtonElement) || !open.isConnected) return;
       open.textContent = "Not found";
+      // The name has to carry the words on screen, or a screen reader still
+      // says Open while the button reads Not found.
+      open.setAttribute("aria-label", `Not found, ${path}`);
       open.setAttribute("aria-disabled", "true");
       announce(`${path} could not be opened. It may have been removed.`);
     });
@@ -219,6 +222,16 @@ void onScanStep((step) => {
 window.addEventListener("scroll", () => {
   const page = document.scrollingElement;
   if (page && (page.scrollTop !== 0 || page.scrollLeft !== 0)) page.scrollTo(0, 0);
+});
+
+// The open Options panel floats over the list, so Escape closes it like any
+// other popup. Focus inside it goes back to its toggle instead of the page.
+const options = $<HTMLDetailsElement>("options");
+options.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !options.open) return;
+  event.preventDefault();
+  options.open = false;
+  options.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
 });
 
 // F5 and Ctrl+R scan again instead of reloading the page, which would wipe the

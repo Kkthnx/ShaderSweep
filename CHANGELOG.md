@@ -13,6 +13,11 @@
 - Keyboard focus no longer drops to the page after **Stop** or after **Open** says **Not found**. It stays on the result or on that button.
 - A second damaged `state.json` is kept as `state.json.bad2` instead of replacing the first, and a record that fails to save no longer leaves a temporary file behind.
 - On FAT and exFAT drives, a read only file that cannot be deleted keeps its read only flag.
+- **Options no longer runs off the top of the window at high Windows zoom.** In a short window the panel now stops below the top edge and scrolls inside.
+- Escape closes the Options panel and puts focus back on Options.
+- After **Restart now**, focus moves to **Cancel restart** and a screen reader hears that the countdown started. Cancelling says so and puts focus on the main button instead of the page.
+- When a stopped clean finishes, focus moves from the result to **Scan again**.
+- A folder button that says **Not found** is now also named that way for a screen reader.
 
 ## 2.4.0
 
