@@ -42,12 +42,15 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Turns on the shutdown privilege. Administrators hold it, but it starts
-/// disabled in the token.
-fn enable_shutdown_privilege() -> Result<(), String> {
+/// Runs `call` with the shutdown privilege turned on, then puts the privilege
+/// back as it was. Administrators hold it, but it starts disabled in the
+/// token, and leaving it enabled afterwards would widen what the rest of the
+/// process can do for no reason.
+fn with_shutdown_privilege<T>(call: impl FnOnce() -> T) -> Result<T, String> {
     // SAFETY: `token` is only used between a successful `OpenProcessToken`
-    // and the `CloseHandle` that follows, and `privileges` is a fully
-    // initialised record that outlives the call.
+    // and the `CloseHandle` on every path below. `privileges` and `previous`
+    // are fully initialised records that outlive the calls using them, and
+    // `previous` is passed with its real size.
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(
@@ -75,50 +78,79 @@ fn enable_shutdown_privilege() -> Result<(), String> {
                 Attributes: SE_PRIVILEGE_ENABLED,
             }],
         };
+        let mut previous = TOKEN_PRIVILEGES {
+            PrivilegeCount: 0,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: LUID {
+                    LowPart: 0,
+                    HighPart: 0,
+                },
+                Attributes: 0,
+            }],
+        };
+        let mut previous_len = 0u32;
         let adjusted = AdjustTokenPrivileges(
             token,
             0,
             &privileges,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+            &mut previous,
+            &mut previous_len,
         );
         // AdjustTokenPrivileges can succeed without granting everything, so
         // the last error is the real answer.
         let granted = adjusted != 0 && GetLastError() == 0;
-        CloseHandle(token);
 
-        if granted {
-            Ok(())
+        let outcome = if granted {
+            Ok(call())
         } else {
             Err("Windows did not allow this app to restart the PC.".into())
+        };
+
+        // `previous` lists only what the first call changed, so restoring it
+        // is a no op when the privilege was already on. A failed restore
+        // cannot be acted on here, and the call itself has already happened.
+        if adjusted != 0 {
+            AdjustTokenPrivileges(
+                token,
+                0,
+                &previous,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
         }
+        CloseHandle(token);
+        outcome
     }
 }
 
 /// Starts a restart countdown. Running apps are never forced closed.
 pub fn request_restart(delay_seconds: u32) -> Result<(), String> {
-    enable_shutdown_privilege()?;
-
     let message = wide(MESSAGE);
-    // SAFETY: `message` is nul terminated and outlives the call. A null
-    // machine name means this computer.
-    let ok = unsafe {
-        InitiateSystemShutdownExW(
-            std::ptr::null(),
-            message.as_ptr(),
-            clamp_delay(delay_seconds),
-            0, // do not force apps with unsaved changes closed
-            1, // restart rather than power off
-            REASON,
-        )
-    };
+    // The last error is read inside the call, before the privilege restore
+    // can overwrite it.
+    let (ok, error) = with_shutdown_privilege(|| {
+        // SAFETY: `message` is nul terminated and outlives the call. A null
+        // machine name means this computer. GetLastError only reads the
+        // thread's last error.
+        unsafe {
+            let ok = InitiateSystemShutdownExW(
+                std::ptr::null(),
+                message.as_ptr(),
+                clamp_delay(delay_seconds),
+                0, // do not force apps with unsaved changes closed
+                1, // restart rather than power off
+                REASON,
+            );
+            (ok, GetLastError())
+        }
+    })?;
 
     if ok != 0 {
         return Ok(());
     }
-    // SAFETY: reads the thread's last error and nothing else.
-    match unsafe { GetLastError() } {
+    match error {
         1115 => Err("Windows is already shutting down.".into()),
         code => Err(format!("Windows refused the restart (error {code}).")),
     }
@@ -126,9 +158,9 @@ pub fn request_restart(delay_seconds: u32) -> Result<(), String> {
 
 /// Cancels a restart countdown that has not finished.
 pub fn cancel_restart() -> Result<(), String> {
-    enable_shutdown_privilege()?;
     // SAFETY: a null machine name means this computer.
-    if unsafe { AbortSystemShutdownW(std::ptr::null()) } != 0 {
+    let ok = with_shutdown_privilege(|| unsafe { AbortSystemShutdownW(std::ptr::null()) })?;
+    if ok != 0 {
         Ok(())
     } else {
         Err("There is no restart to cancel, or it has already begun.".into())

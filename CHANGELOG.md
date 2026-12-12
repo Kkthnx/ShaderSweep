@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Stop during the first moment of a clean now works.** A stop sent before the clean had started on its worker was wiped when it did start, so the clean ran to the end. The stop is now cleared when a clean ends instead.
+- The restart and cancel restart buttons turn the shutdown privilege back off after asking Windows, instead of leaving it on for the rest of the session.
+
 ## 2.4.0
 
 ### Added

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,10 +24,59 @@ use crate::state::{self, LastClean, QueuedFile, RunSummary};
 use crate::system;
 
 /// Set by the window's Cancel button and checked between files.
-static CANCEL: AtomicBool = AtomicBool::new(false);
+static CANCEL: CancelSwitch = CancelSwitch::new();
 
 pub fn request_cancel() {
-    CANCEL.store(true, Ordering::Relaxed);
+    CANCEL.request();
+}
+
+/// The cancel flag plus a count of runs using it.
+///
+/// The window can send Cancel before the clean command has started on its
+/// worker thread. Clearing the flag at the start of a run would lose that
+/// request, so it is cleared when the last running clean ends instead. The
+/// count lives behind a lock so a run ending cannot clear a cancel that
+/// arrived for a run starting at the same moment.
+struct CancelSwitch {
+    flag: AtomicBool,
+    running: Mutex<u32>,
+}
+
+impl CancelSwitch {
+    const fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            running: Mutex::new(0),
+        }
+    }
+
+    fn request(&self) {
+        // Held so the flag cannot change between a run ending and the clear.
+        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        self.flag.store(true, Ordering::Relaxed);
+    }
+
+    /// Marks a run as started. The returned guard ends it, on every path.
+    fn begin(&self) -> RunGuard<'_> {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        RunGuard(self)
+    }
+
+    fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+struct RunGuard<'a>(&'a CancelSwitch);
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        let mut running = self.0.running.lock().unwrap_or_else(|e| e.into_inner());
+        *running = running.saturating_sub(1);
+        if *running == 0 {
+            self.0.flag.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 /// How often the window hears about progress, at most. Updating on every file
@@ -277,7 +327,7 @@ pub fn clean(
     queue_locked: bool,
     progress: impl FnMut(Progress) + Send,
 ) -> Result<CleanResult, String> {
-    CANCEL.store(false, Ordering::Relaxed);
+    let _run_guard = CANCEL.begin();
 
     let ctx = Context::detect();
     let queue = if queue_locked {
@@ -285,7 +335,15 @@ pub fn clean(
     } else {
         HashSet::new()
     };
-    let mut run = clean_with(&ctx, &queue, ids, preview, queue_locked, &CANCEL, progress)?;
+    let mut run = clean_with(
+        &ctx,
+        &queue,
+        ids,
+        preview,
+        queue_locked,
+        CANCEL.flag(),
+        progress,
+    )?;
 
     let adapters = drivers::installed();
     let now = SystemTime::now()
@@ -993,6 +1051,31 @@ mod tests {
         assert!(run.result.cancelled);
         assert!(!run.shader_cleaned);
         assert!(m.d3d.join("shader.bin").exists());
+    }
+
+    #[test]
+    fn a_cancel_sent_before_the_run_starts_still_stops_it() {
+        let switch = CancelSwitch::new();
+        switch.request();
+        let run = switch.begin();
+        assert!(switch.flag().load(Ordering::Relaxed));
+        drop(run);
+        assert!(
+            !switch.flag().load(Ordering::Relaxed),
+            "cleared once it ends"
+        );
+    }
+
+    #[test]
+    fn one_run_ending_does_not_clear_a_cancel_for_another() {
+        let switch = CancelSwitch::new();
+        let first = switch.begin();
+        let second = switch.begin();
+        switch.request();
+        drop(first);
+        assert!(switch.flag().load(Ordering::Relaxed));
+        drop(second);
+        assert!(!switch.flag().load(Ordering::Relaxed));
     }
 
     #[test]
