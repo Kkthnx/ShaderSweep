@@ -117,11 +117,12 @@ fn try_remove(path: &Path, root: &Path) -> Removal {
     // leave the loser with access denied while the winner's delete is still
     // pending. On this PC that clears within 2 ms. On a slower machine with
     // antivirus looking at every file it took longer, so the wait backs off,
-    // about 90 ms at most. A file held open by a driver reports a sharing
-    // violation instead, so a truly stuck file never waits here.
+    // about 90 ms at most. A running program's file or one the user may not
+    // delete also answers access denied, but is not pending, so it is called
+    // stuck at once rather than waited on for every such file.
     for wait in RETRY_WAITS_MS {
         let denied = matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
-        if !denied {
+        if !denied || !native::delete_pending(path) {
             break;
         }
         thread::sleep(Duration::from_millis(wait));
@@ -843,6 +844,49 @@ mod tests {
 
         assert_eq!(quiet(&root), Outcome::default());
         assert!(outside.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn a_folder_whose_parent_became_a_link_after_the_scan_is_not_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("precious");
+        file(&outside.join("Cache").join("keep.txt"), 7);
+        // The scan resolved and approved this folder at its real place.
+        let root = dir.path().join("Battle.net").join("Cache");
+        file(&root.join("old.bin"), 5);
+        let approved = native::real_folder(&root).unwrap();
+
+        // Then its parent is swapped for a junction to a folder that happens
+        // to have a child of the same name.
+        fs::rename(dir.path().join("Battle.net"), dir.path().join("moved")).unwrap();
+        junction(&dir.path().join("Battle.net"), &outside);
+
+        assert_eq!(quiet(&approved), Outcome::default());
+        assert!(outside.join("Cache").join("keep.txt").exists());
+    }
+
+    #[test]
+    fn a_running_program_is_called_stuck_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = native::real_folder(dir.path()).unwrap();
+        let exe = root.join("ping.exe");
+        fs::copy(r"C:\Windows\System32\PING.EXE", &exe).unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "4", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Long enough for the image to be mapped, far shorter than its run.
+        thread::sleep(Duration::from_millis(150));
+
+        let started = std::time::Instant::now();
+        let removal = try_remove(&exe, &root);
+        let took = started.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(removal, Removal::Stuck);
+        assert!(took < Duration::from_millis(40), "waited {took:?}");
     }
 
     #[test]

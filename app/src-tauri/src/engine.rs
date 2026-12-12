@@ -588,7 +588,15 @@ mod tests {
             {
                 continue;
             }
-            assert_eq!(b.files, a.files, "{} changed during a preview", b.id);
+            // Windows writes a Prefetch entry for any program another test
+            // starts, so a row may grow. A preview that deleted would shrink it.
+            assert!(
+                a.files >= b.files,
+                "{} lost files during a preview: {} then {}",
+                b.id,
+                b.files,
+                a.files
+            );
         }
     }
 

@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, GetDiskFreeSpaceExW,
-    GetFinalPathNameByHandleW, MoveFileExW, SetFileInformationByHandle, DELETE,
+    GetFinalPathNameByHandleW, GetLongPathNameW, MoveFileExW, SetFileInformationByHandle, DELETE,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
@@ -114,14 +114,60 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
 }
 
 /// The real place of a folder that is about to be emptied. A folder that is
-/// itself a link is refused.
+/// itself a link is refused, and so is one reached through a link anywhere
+/// above it. The folder was checked against the allow list at its real place
+/// when the scan resolved it. A parent swapped for a junction since then
+/// would move the whole clean somewhere that was never checked, so the
+/// folder must still be where its own name says.
 pub fn real_folder(path: &Path) -> io::Result<PathBuf> {
     let file = open_no_follow(path, FILE_READ_ATTRIBUTES)?;
     let meta = file.metadata()?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    final_path(&file)
+    let real = final_path(&file)?;
+    if !same_place(&real, &long_name(path)?) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(real)
+}
+
+/// `path` with every short 8.3 name spelled out. Unlike the final path this
+/// follows no links, so the two differ only when a link lies on the way.
+fn long_name(path: &Path) -> io::Result<PathBuf> {
+    let wide_path = wide(long_form(path).as_os_str());
+    let mut buf = vec![0u16; 300];
+    loop {
+        // SAFETY: `wide_path` is nul terminated, and the length passed is the
+        // buffer's real length.
+        let len =
+            unsafe { GetLongPathNameW(wide_path.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+                as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(plain(Path::new(&OsString::from_wide(&buf))));
+        }
+        buf.resize(len, 0);
+    }
+}
+
+/// The same folder, ignoring case and a trailing separator, as Windows does.
+fn same_place(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Another program has marked the entry deleted and not let go of it yet.
+/// Such an entry refuses even an open to read its attributes, which a
+/// running program's file or a file the user may not delete still allows.
+pub fn delete_pending(path: &Path) -> bool {
+    matches!(
+        open_no_follow(path, FILE_READ_ATTRIBUTES),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied
+    )
 }
 
 /// Where the entry at `path` really is, if that is inside `root`. Reading
