@@ -271,11 +271,23 @@ fn mark_deleted_legacy(file: &File) -> io::Result<()> {
         };
         set_info(file, FileBasicInfo, &basic)?;
     }
-    set_info(
+    let marked = set_info(
         file,
         FileDispositionInfo,
         &FILE_DISPOSITION_INFO { DeleteFile: true },
-    )
+    );
+    if marked.is_err() && attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        // The file stays, so it keeps the read only flag its owner set.
+        let restore = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: attributes,
+        };
+        let _ = set_info(file, FileBasicInfo, &restore);
+    }
+    marked
 }
 
 /// When Windows last started, in seconds since the Unix epoch. A restart

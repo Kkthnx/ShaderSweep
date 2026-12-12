@@ -755,9 +755,20 @@ button {
   cursor: pointer;
 }
 
-.open:hover {
+.open:hover:not([aria-disabled="true"]) {
   color: var(--accent-hover);
   text-decoration: underline;
+}
+
+/* A folder that could not be opened. Still focusable, so it says why. */
+.open[aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+
+/* Holds focus while the main button is disabled, with no ring of its own. */
+#summary:focus {
+  outline: none;
 }
 
 /* ---- progress ---- */

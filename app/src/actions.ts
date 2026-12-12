@@ -34,7 +34,15 @@ export function keepFocus(): void {
     active === document.body ||
     !active.isConnected ||
     (active as HTMLButtonElement).disabled === true;
-  if (lost) el.go.focus({ preventScroll: true });
+  if (!lost) return;
+  if (!el.go.disabled) {
+    el.go.focus({ preventScroll: true });
+    return;
+  }
+  // The main button is disabled too, as it is while a stop is under way. The
+  // result area says what is happening, so focus waits there instead.
+  el.summary.tabIndex = -1;
+  el.summary.focus({ preventScroll: true });
 }
 
 export async function runScan(): Promise<void> {
@@ -137,6 +145,8 @@ export async function stopClean(): Promise<void> {
   state.cancelling = true;
   renderDock();
   renderSummary();
+  // The button that was pressed now reads Stopping and is disabled.
+  keepFocus();
   try {
     await cancelClean(cleanRun);
   } catch {

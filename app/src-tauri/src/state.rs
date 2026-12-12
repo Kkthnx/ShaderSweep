@@ -107,7 +107,15 @@ fn lock(path: &Path) -> std::io::Result<Lock> {
 fn load_for_update(path: &Path) -> std::io::Result<Option<LastClean>> {
     match load_from(path) {
         Err(e) if e.kind() == ErrorKind::InvalidData => {
-            fs::rename(path, path.with_extension("json.bad"))?;
+            // The first damaged record held the longest history, so a later
+            // one goes beside it instead of over it. Two at most.
+            let first = path.with_extension("json.bad");
+            let aside = if first.exists() {
+                path.with_extension("json.bad2")
+            } else {
+                first
+            };
+            fs::rename(path, aside)?;
             Ok(None)
         }
         other => other,
@@ -170,8 +178,14 @@ fn write_to(path: &Path, record: &LastClean) -> std::io::Result<()> {
     // Through a temporary file, so a crash never leaves half a record. The
     // name carries the process id, so two processes never share one.
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(record)?)?;
-    fs::rename(&tmp, path)
+    let written =
+        fs::write(&tmp, serde_json::to_vec_pretty(record)?).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        // Each process id leaves its own name, so a failed write would
+        // otherwise add a new stray file every run.
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 pub fn save(run: &RunSummary) -> std::io::Result<()> {
@@ -414,6 +428,35 @@ mod tests {
             b"{ half a rec"
         );
         assert!(!path.exists());
+
+        // A second damaged record does not replace the first.
+        fs::write(&path, b"also broken").unwrap();
+        assert_eq!(load_for_update(&path).unwrap(), None);
+        assert_eq!(
+            fs::read(path.with_extension("json.bad")).unwrap(),
+            b"{ half a rec"
+        );
+        assert_eq!(
+            fs::read(path.with_extension("json.bad2")).unwrap(),
+            b"also broken"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder where the record should be makes the final rename fail.
+        let path = dir.path().join("state.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside.txt"), b"x").unwrap();
+
+        assert!(write_to(&path, &LastClean::default()).is_err());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("state.json")]);
     }
 
     #[test]

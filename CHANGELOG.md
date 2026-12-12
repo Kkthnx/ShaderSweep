@@ -10,6 +10,9 @@
 
 - **Stop during the first moment of a clean now works.** A stop sent before the clean had started on its worker was wiped when it did start, so the clean ran to the end. Each clean now has a number that Stop carries, so a stop reaches the run it was meant for, even before that run starts, and a stop that lands just after a clean ends no longer stops the next one.
 - The restart and cancel restart buttons turn the shutdown privilege back off after asking Windows, instead of leaving it on for the rest of the session.
+- Keyboard focus no longer drops to the page after **Stop** or after **Open** says **Not found**. It stays on the result or on that button.
+- A second damaged `state.json` is kept as `state.json.bad2` instead of replacing the first, and a record that fails to save no longer leaves a temporary file behind.
+- On FAT and exFAT drives, a read only file that cannot be deleted keeps its read only flag.
 
 ## 2.4.0
 

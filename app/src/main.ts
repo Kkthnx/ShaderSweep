@@ -157,13 +157,16 @@ el.list.addEventListener("click", (event) => {
 
   const open = target.closest<HTMLElement>("[data-open]");
   if (open?.dataset.open) {
+    // Kept focusable after a failed open so keyboard focus is not lost, so
+    // clicks on it are ignored here instead of by the disabled attribute.
+    if (open.getAttribute("aria-disabled") === "true") return;
     const path = open.dataset.open;
     // A folder a clean or another app removed cannot be opened. Say so on
     // the button instead of doing nothing.
     void reveal(path).catch(() => {
       if (!(open instanceof HTMLButtonElement) || !open.isConnected) return;
       open.textContent = "Not found";
-      open.disabled = true;
+      open.setAttribute("aria-disabled", "true");
       announce(`${path} could not be opened. It may have been removed.`);
     });
     return;
