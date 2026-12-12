@@ -12,7 +12,7 @@ use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crate::fsutil::{is_reparse, Eligible, Verdict};
+use crate::fsutil::{is_folder, is_link, local_len, Eligible, Verdict};
 use crate::native;
 use crate::pending;
 
@@ -278,9 +278,12 @@ pub fn clear_contents(
                 let Ok(meta) = entry.metadata() else {
                     continue;
                 };
-                let link = is_reparse(&meta);
+                // Only a reparse point that stands for another name is a
+                // link. A cloud placeholder or deduplicated file holds its own
+                // data, so it is sized, entered and deleted like any other.
+                let link = is_link(&path, &meta);
 
-                if meta.is_dir() && !link {
+                if is_folder(&meta) && !link {
                     if options
                         .eligible
                         .enters(&entry.file_name().to_string_lossy(), at_top)
@@ -316,7 +319,7 @@ pub fn clear_contents(
                     continue;
                 }
 
-                let _ = send.send((path, meta.len()));
+                let _ = send.send((path, local_len(&meta)));
             }
         }
 
@@ -775,6 +778,34 @@ mod tests {
         assert_eq!(out.removed_files, 1, "the link is counted");
         assert_eq!(out.freed, 0, "a link frees nothing");
         assert_eq!(out.failed_files, 0);
+    }
+
+    #[test]
+    fn a_file_whose_data_is_elsewhere_is_removed_but_frees_nothing() {
+        use std::os::windows::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("DXCache");
+        file(&root.join("here.bin"), 20);
+        let away = root.join("away.bin");
+        file(&away, 40);
+        let wide: Vec<u16> = away
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a nul terminated path that outlives the call.
+        // 0x1000 is FILE_ATTRIBUTE_OFFLINE, what an archived file carries.
+        let set = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), 0x1000)
+        };
+        assert_ne!(set, 0, "could not mark the file offline");
+
+        let out = quiet(&root);
+
+        assert_eq!(out.freed, 20, "only the local file frees space");
+        assert_eq!(out.removed_files, 2);
+        assert_eq!(out.failed_files, 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]

@@ -179,6 +179,12 @@ pub fn is_allowed(path: &Path, system_drive: &Path, windows_dir: &Path) -> bool 
 ///
 /// The clean then works on the real place, so a link swapped in above it
 /// later changes nothing.
+///
+/// A volume the mount manager has no drive letter or folder for, as with
+/// some RAM disks and virtual drives, cannot be named this way, so a cache
+/// there is skipped. A volume mounted in a folder resolves fine. Naming the
+/// skipped kind another way would mean a second path form for the allow list
+/// and every check after it, and leaving such a cache alone is always safe.
 pub fn resolve(path: &Path, system_drive: &Path, windows_dir: &Path) -> Option<PathBuf> {
     if !is_allowed(path, system_drive, windows_dir) {
         return None;

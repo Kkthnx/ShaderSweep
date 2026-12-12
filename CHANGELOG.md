@@ -13,6 +13,9 @@
 - Keyboard focus no longer drops to the page after **Stop** or after **Open** says **Not found**. It stays on the result or on that button.
 - A second damaged `state.json` is kept as `state.json.bad2` instead of replacing the first, and a record that fails to save no longer leaves a temporary file behind.
 - On FAT and exFAT drives, a read only file that cannot be deleted keeps its read only flag.
+- Cloud placeholders, deduplicated files and other reparse points that hold data are no longer treated as links. They are sized, entered and freed like the files and folders they are, still deleted without being followed. Only symlinks, junctions, mount points and other name surrogates count as links.
+- A cloud or archived file whose data is not on this PC no longer counts toward the size or the space freed.
+- A file on a volume Windows cannot name with a drive letter, such as some RAM disks, is counted as left behind instead of as already gone. Caches on such volumes are still skipped, since every safety check works on drive letter paths.
 
 ## 2.4.0
 
