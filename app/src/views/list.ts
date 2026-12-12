@@ -37,7 +37,14 @@ function renderRow(p: ProviderScan): string {
     ? `<ul class="folders">${p.folders
         .map(
           (f) =>
-            `<li><span class="path" title="${escapeHtml(f.path)}"><bdi>${escapeHtml(f.path)}</bdi></span><span class="size">${formatBytes(f.bytes)}</span><button class="open" type="button" data-open="${escapeHtml(f.path)}" aria-label="Open ${escapeHtml(f.path)}">Open</button></li>`,
+            `<li><span class="path" title="${escapeHtml(f.path)}"><bdi>${escapeHtml(f.path)}</bdi></span><span class="size">${formatBytes(f.bytes)}</span><button class="open" type="button" data-open="${escapeHtml(f.path)}" aria-label="Open ${escapeHtml(f.path)}">Open</button></li>` +
+            // Game names come from files on disk, so they are escaped like paths.
+            (f.breakdown ?? [])
+              .map(
+                (g) =>
+                  `<li class="part"><span class="part-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</span><span class="size">${formatBytes(g.bytes)}</span></li>`,
+              )
+              .join(""),
         )
         .join("")}</ul>`
     : p.found

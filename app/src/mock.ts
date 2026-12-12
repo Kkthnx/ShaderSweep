@@ -3,6 +3,7 @@
 // address to see other states.
 import type {
   CleanResult,
+  Folder,
   GroupId,
   Progress,
   ProviderScan,
@@ -56,6 +57,34 @@ const SEEDS: Seed[] = [
   { id: "installers", label: "Driver installer leftovers", blurb: "Extracted installers in C:\\AMD and C:\\NVIDIA\\DisplayDriver. Off by default so you can still roll back.", group: "housekeeping", bytes: 2.58 * GB, on: false, note: "Skip this while a driver install is running." },
 ];
 
+/** Two libraries with named games, one appid with no manifest and a few loose files. */
+function steamFolders(bytes: number): Folder[] {
+  const main = Math.round(bytes * 0.8);
+  const second = bytes - main;
+  const cs = Math.round(main * 0.55);
+  const dota = Math.round(main * 0.3);
+  const bg3 = Math.round(second * 0.85);
+  return [
+    {
+      path: "C:\\Program Files (x86)\\Steam\\steamapps\\shadercache",
+      bytes: main,
+      breakdown: [
+        { name: "Counter-Strike 2", bytes: cs },
+        { name: "Dota 2", bytes: dota },
+        { name: "1172470", bytes: main - cs - dota },
+      ],
+    },
+    {
+      path: "D:\\SteamLibrary\\steamapps\\shadercache",
+      bytes: second,
+      breakdown: [
+        { name: "Baldur's Gate 3", bytes: bg3 },
+        { name: "Other files", bytes: second - bg3 },
+      ],
+    },
+  ];
+}
+
 function providers(): ProviderScan[] {
   return SEEDS.map((s) => {
     const bytes = mode === "empty" ? 0 : s.bytes;
@@ -73,12 +102,14 @@ function providers(): ProviderScan[] {
       bytes,
       files: bytes > 0 ? Math.max(1, Math.round(bytes / (4 * MB))) : 0,
       folders:
-        bytes > 0 && s.group !== "housekeeping"
-          ? [
-              { path: `C:\\Users\\Player\\AppData\\Local\\${s.label.split(" ")[0]}\\Cache`, bytes: Math.round(bytes * 0.9) },
-              { path: `C:\\Windows\\System32\\config\\systemprofile\\AppData\\Local\\${s.label.split(" ")[0]}\\Cache`, bytes: Math.round(bytes * 0.1) },
-            ]
-          : [],
+        bytes > 0 && s.id === "steam"
+          ? steamFolders(bytes)
+          : bytes > 0 && s.group !== "housekeeping"
+            ? [
+                { path: `C:\\Users\\Player\\AppData\\Local\\${s.label.split(" ")[0]}\\Cache`, bytes: Math.round(bytes * 0.9) },
+                { path: `C:\\Windows\\System32\\config\\systemprofile\\AppData\\Local\\${s.label.split(" ")[0]}\\Cache`, bytes: Math.round(bytes * 0.1) },
+              ]
+            : [],
       running: s.running ?? [],
     };
   });

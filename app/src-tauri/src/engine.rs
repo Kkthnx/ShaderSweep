@@ -20,6 +20,7 @@ use crate::providers::{self, Kind, Provider, PROVIDERS};
 use crate::report;
 use crate::safety::resolve;
 use crate::state::{self, LastClean, QueuedFile, RunSummary};
+use crate::steam;
 use crate::system;
 
 /// Set by the window's Cancel button and checked between files.
@@ -80,9 +81,17 @@ fn scan_provider(provider: &Provider, ctx: &Context, live: &Live) -> ProviderSca
                 let size = dir_size_where(&path, &eligible);
                 bytes += size.bytes;
                 files += size.files;
+                // Only Steam keeps one subfolder per game with a name on
+                // disk to match it, so only that row gets a breakdown.
+                let breakdown = if provider.id == "steam" {
+                    steam::game_breakdown(&path, &eligible, size.bytes)
+                } else {
+                    Vec::new()
+                };
                 folders.push(Folder {
                     path: path.to_string_lossy().into_owned(),
                     bytes: size.bytes,
+                    breakdown,
                 });
             }
             folders.sort_by_key(|f| std::cmp::Reverse(f.bytes));
@@ -772,6 +781,36 @@ mod tests {
         assert_eq!(by("temp").bytes, 60);
         // Only the thumbnail database counts, not its neighbour.
         assert_eq!(by("thumbnails").bytes, 25);
+    }
+
+    #[test]
+    fn steam_row_names_each_game_and_still_targets_the_whole_cache() {
+        let mut m = fake_machine();
+        let library = m._dir.path().join("SteamLibrary");
+        let cache = library.join("steamapps").join("shadercache");
+        put(&cache.join("730").join("a.foz"), 70);
+        put(&cache.join("570").join("b.foz"), 30);
+        fs::write(
+            library.join("steamapps").join("appmanifest_730.acf"),
+            "\"AppState\"\n{\n\t\"name\"\t\t\"Counter-Strike 2\"\n}\n",
+        )
+        .unwrap();
+        m.ctx.steam_libraries = vec![library];
+
+        let result = do_scan(&m, &[]);
+        let steam = result.providers.iter().find(|p| p.id == "steam").unwrap();
+
+        assert_eq!(steam.bytes, 100);
+        assert_eq!(steam.folders.len(), 1);
+        let folder = &steam.folders[0];
+        // Targets are resolved, so a short temp path comes back in long form.
+        assert!(Path::new(&folder.path).ends_with(r"SteamLibrary\steamapps\shadercache"));
+        let names: Vec<_> = folder.breakdown.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Counter-Strike 2", "570"]);
+        assert_eq!(folder.breakdown.iter().map(|p| p.bytes).sum::<u64>(), 100);
+        // Other rows carry no breakdown.
+        let nvidia = result.providers.iter().find(|p| p.id == "nvidia").unwrap();
+        assert!(nvidia.folders.iter().all(|f| f.breakdown.is_empty()));
     }
 
     #[test]

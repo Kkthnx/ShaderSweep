@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The Steam row names each game.** Expanding it lists every game under its library, such as `Counter-Strike 2  412 MB`, largest first, with the name taken from Steam's own app manifest. A game Steam has no manifest for shows its app ID. The clean still empties each library's whole `shadercache` folder, exactly as before.
+
 ## 2.4.0
 
 ### Added
