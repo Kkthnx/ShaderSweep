@@ -37,12 +37,13 @@ async fn scan(app: AppHandle) -> Result<ScanResult, String> {
 #[tauri::command]
 async fn clean(
     app: AppHandle,
+    run_id: u64,
     ids: Vec<String>,
     preview: bool,
     queue_locked: bool,
 ) -> Result<CleanResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        engine::clean(&ids, preview, queue_locked, |p| {
+        engine::clean(run_id, &ids, preview, queue_locked, |p| {
             let _ = app.emit("clean-progress", p);
         })
     })
@@ -51,8 +52,8 @@ async fn clean(
 }
 
 #[tauri::command]
-fn cancel_clean() {
-    engine::request_cancel();
+fn cancel_clean(run_id: u64) {
+    engine::request_cancel(run_id);
 }
 
 #[tauri::command]

@@ -18,6 +18,9 @@ export function fail(error: unknown): void {
  * later scan or a running clean depends on.
  */
 let generation = 0;
+// Names the current clean so a Stop only reaches it. The clock rather than a
+// counter, so a reloaded window never reuses the number of an earlier run.
+let cleanRun = 0;
 
 /**
  * When the control that had focus disappears or is disabled by a redraw,
@@ -100,7 +103,8 @@ export async function runClean(): Promise<void> {
   el.scroll.scrollTo({ top: 0 });
 
   try {
-    state.result = await clean(ids, state.preview, state.queue);
+    cleanRun = Math.max(Date.now(), cleanRun + 1);
+    state.result = await clean(cleanRun, ids, state.preview, state.queue);
     state.phase = "done";
     render();
 
@@ -134,7 +138,7 @@ export async function stopClean(): Promise<void> {
   renderDock();
   renderSummary();
   try {
-    await cancelClean();
+    await cancelClean(cleanRun);
   } catch {
     /* the run ends on its own either way */
   }

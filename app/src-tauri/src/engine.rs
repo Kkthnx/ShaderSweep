@@ -23,62 +23,52 @@ use crate::safety::resolve;
 use crate::state::{self, LastClean, QueuedFile, RunSummary};
 use crate::system;
 
-/// Set by the window's Cancel button and checked between files.
+/// Set by the window's Stop button and checked between files.
 static CANCEL: CancelSwitch = CancelSwitch::new();
 
-pub fn request_cancel() {
-    CANCEL.request();
+/// Stops the clean the window numbered `run`.
+pub fn request_cancel(run: u64) {
+    CANCEL.request(run);
 }
 
-/// The cancel flag plus a count of runs using it.
+/// The stop flag, tied to the run the window asked to stop.
 ///
-/// The window can send Cancel before the clean command has started on its
-/// worker thread. Clearing the flag at the start of a run would lose that
-/// request, so it is cleared when the last running clean ends instead. The
-/// count lives behind a lock so a run ending cannot clear a cancel that
-/// arrived for a run starting at the same moment.
+/// The window numbers each clean and sends that number with Stop. A stop can
+/// arrive before its clean has started on the worker thread, which must still
+/// stop it, or just after its clean ended, which must not stop the next one.
+/// A plain flag gets one of those two wrong, the number gets both right.
 struct CancelSwitch {
     flag: AtomicBool,
-    running: Mutex<u32>,
+    /// The run now going and the last run a stop was asked for.
+    runs: Mutex<(u64, u64)>,
 }
 
 impl CancelSwitch {
     const fn new() -> Self {
         Self {
             flag: AtomicBool::new(false),
-            running: Mutex::new(0),
+            runs: Mutex::new((0, 0)),
         }
     }
 
-    fn request(&self) {
-        // Held so the flag cannot change between a run ending and the clear.
-        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        self.flag.store(true, Ordering::Relaxed);
+    fn request(&self, run: u64) {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        runs.1 = run;
+        if run != 0 && runs.0 == run {
+            self.flag.store(true, Ordering::Relaxed);
+        }
     }
 
-    /// Marks a run as started. The returned guard ends it, on every path.
-    fn begin(&self) -> RunGuard<'_> {
-        *self.running.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        RunGuard(self)
-    }
-
-    fn flag(&self) -> &AtomicBool {
+    /// Marks `run` as the one going. A stop already sent for it applies.
+    /// Run 0 is one nothing can stop, such as a command line clean.
+    fn begin(&self, run: u64) -> &AtomicBool {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        runs.0 = run;
+        self.flag
+            .store(run != 0 && runs.1 == run, Ordering::Relaxed);
         &self.flag
     }
 }
-
-struct RunGuard<'a>(&'a CancelSwitch);
-
-impl Drop for RunGuard<'_> {
-    fn drop(&mut self) {
-        let mut running = self.0.running.lock().unwrap_or_else(|e| e.into_inner());
-        *running = running.saturating_sub(1);
-        if *running == 0 {
-            self.0.flag.store(false, Ordering::Relaxed);
-        }
-    }
-}
-
 /// How often the window hears about progress, at most. Updating on every file
 /// would flood it, and the eye cannot follow more than this anyway.
 const PROGRESS_INTERVAL_MS: u128 = 60;
@@ -322,12 +312,13 @@ pub struct Run {
 }
 
 pub fn clean(
+    run_id: u64,
     ids: &[String],
     preview: bool,
     queue_locked: bool,
     progress: impl FnMut(Progress) + Send,
 ) -> Result<CleanResult, String> {
-    let _run_guard = CANCEL.begin();
+    let cancel = CANCEL.begin(run_id);
 
     let ctx = Context::detect();
     let queue = if queue_locked {
@@ -335,15 +326,7 @@ pub fn clean(
     } else {
         HashSet::new()
     };
-    let mut run = clean_with(
-        &ctx,
-        &queue,
-        ids,
-        preview,
-        queue_locked,
-        CANCEL.flag(),
-        progress,
-    )?;
+    let mut run = clean_with(&ctx, &queue, ids, preview, queue_locked, cancel, progress)?;
 
     let adapters = drivers::installed();
     let now = SystemTime::now()
@@ -1054,30 +1037,37 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_sent_before_the_run_starts_still_stops_it() {
+    fn a_stop_sent_before_its_run_starts_still_stops_it() {
         let switch = CancelSwitch::new();
-        switch.request();
-        let run = switch.begin();
-        assert!(switch.flag().load(Ordering::Relaxed));
-        drop(run);
-        assert!(
-            !switch.flag().load(Ordering::Relaxed),
-            "cleared once it ends"
-        );
+        switch.request(7);
+        assert!(switch.begin(7).load(Ordering::Relaxed));
     }
 
     #[test]
-    fn one_run_ending_does_not_clear_a_cancel_for_another() {
+    fn a_stop_that_lands_after_its_run_ended_leaves_the_next_run_alone() {
         let switch = CancelSwitch::new();
-        let first = switch.begin();
-        let second = switch.begin();
-        switch.request();
-        drop(first);
-        assert!(switch.flag().load(Ordering::Relaxed));
-        drop(second);
-        assert!(!switch.flag().load(Ordering::Relaxed));
+        switch.begin(7);
+        // Run 7 has ended, but the window has not heard yet and sends Stop.
+        switch.request(7);
+        assert!(!switch.begin(8).load(Ordering::Relaxed));
     }
 
+    #[test]
+    fn a_command_line_run_is_never_stopped() {
+        let switch = CancelSwitch::new();
+        assert!(!switch.begin(0).load(Ordering::Relaxed));
+        switch.request(0);
+        assert!(!switch.begin(0).load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_stop_during_the_run_stops_it() {
+        let switch = CancelSwitch::new();
+        let flag = switch.begin(3);
+        assert!(!flag.load(Ordering::Relaxed));
+        switch.request(3);
+        assert!(flag.load(Ordering::Relaxed));
+    }
     #[test]
     fn driver_changes_and_totals_come_through_the_scan() {
         let m = fake_machine();
